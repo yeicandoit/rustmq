@@ -39,6 +39,7 @@ use crate::{
     authorization::{
         AuthorizationEngine, AuthorizationSession, DenyAction, SubscriptionAuthorization,
     },
+    banned::{BanError, BanKind, NewBan},
     broker::{
         AdministrativeDisconnect, Broker, ConnectionOptions, DeliveryTarget, Outbound,
         SubscriptionOptions,
@@ -88,6 +89,7 @@ impl RunningServer {
 }
 
 pub async fn spawn(config: Config, broker: Broker) -> Result<RunningServer> {
+    config.validate_flapping()?;
     config.validate_management()?;
     if config.management.bearer_enabled {
         let users = broker.dashboard_users();
@@ -106,6 +108,22 @@ pub async fn spawn(config: Config, broker: Broker) -> Result<RunningServer> {
             .context("join Dashboard user bootstrap")?
             .map_err(|error| anyhow::anyhow!("bootstrap Dashboard user: {error:?}"))?;
     }
+    if config.management.enabled {
+        if let Some(path) = config.management.api_key_bootstrap_file.clone() {
+            let api_keys = broker.api_keys();
+            let created_at_epoch_s = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            tokio::task::spawn_blocking(move || {
+                api_keys.load_bootstrap_file(&path, created_at_epoch_s)
+            })
+            .await
+            .context("join API key bootstrap")??;
+        }
+    }
+    let management_state =
+        management::ApiState::new(broker.clone(), config.node.id.clone(), &config.management);
     let authorization = AuthorizationEngine::compile(&config.authorization)
         .context("compile authorization configuration")?;
     let tls_acceptor = if config.mqtt_tls.enabled {
@@ -346,8 +364,6 @@ pub async fn spawn(config: Config, broker: Broker) -> Result<RunningServer> {
         None
     };
 
-    let management_state =
-        management::ApiState::new(broker.clone(), config.node.id.clone(), &config.management);
     let management_app = management::router(management_state, config.management.enabled);
     let app = Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
@@ -466,6 +482,8 @@ struct QuicDataContext {
     client_id: String,
     connection: u64,
     version: ProtocolVersion,
+    publisher_username: Option<String>,
+    peer_host: IpAddr,
     authorization: Arc<AuthorizationSession>,
     inbound_topic_aliases: Arc<Mutex<HashMap<u16, String>>>,
     activity: mpsc::Sender<()>,
@@ -565,6 +583,27 @@ async fn handle_quic_data_stream(
                             )
                             .map_err(|reason| anyhow::anyhow!("invalid topic alias: {reason:#04x}"))?;
                             let packet_id = publish.packet_id;
+                            if publisher_is_banned(
+                                &runtime.broker,
+                                &runtime.context.client_id,
+                                runtime.context.publisher_username.as_deref(),
+                                runtime.context.peer_host,
+                            ) {
+                                runtime
+                                    .broker
+                                    .metrics()
+                                    .dropped
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                write_publish_denied(
+                                    send,
+                                    runtime.context.version,
+                                    publish.qos,
+                                    packet_id,
+                                    DenyAction::Ignore,
+                                )
+                                .await?;
+                                continue;
+                            }
                             if !runtime
                                 .context
                                 .authorization
@@ -607,6 +646,27 @@ async fn handle_quic_data_stream(
                             )
                             .map_err(|reason| anyhow::anyhow!("invalid topic alias: {reason:#04x}"))?;
                             let packet_id = publish.packet_id.context("QoS2 packet missing id")?;
+                            if publisher_is_banned(
+                                &runtime.broker,
+                                &runtime.context.client_id,
+                                runtime.context.publisher_username.as_deref(),
+                                runtime.context.peer_host,
+                            ) {
+                                runtime
+                                    .broker
+                                    .metrics()
+                                    .dropped
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                write_publish_denied(
+                                    send,
+                                    runtime.context.version,
+                                    publish.qos,
+                                    Some(packet_id),
+                                    DenyAction::Ignore,
+                                )
+                                .await?;
+                                continue;
+                            }
                             if !runtime
                                 .context
                                 .authorization
@@ -644,9 +704,22 @@ async fn handle_quic_data_stream(
                         }
                         Packet::PubRel(packet_id) => {
                             if let Some(publish) = qos2_pending.remove(&packet_id) {
-                                runtime
-                                    .broker
-                                    .publish_from(Some(&runtime.context.client_id), publish);
+                                if publisher_is_banned(
+                                    &runtime.broker,
+                                    &runtime.context.client_id,
+                                    runtime.context.publisher_username.as_deref(),
+                                    runtime.context.peer_host,
+                                ) {
+                                    runtime
+                                        .broker
+                                        .metrics()
+                                        .dropped
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                } else {
+                                    runtime
+                                        .broker
+                                        .publish_from(Some(&runtime.context.client_id), publish);
+                                }
                                 qos2_complete.insert(packet_id);
                             }
                             write_packet(
@@ -1111,6 +1184,8 @@ struct ConnectionState {
     client_id: String,
     token: u64,
     version: ProtocolVersion,
+    publisher_username: Option<String>,
+    peer_host: IpAddr,
     session_expiry_interval: u32,
     keep_alive: u16,
     authentication_method: Option<String>,
@@ -1318,7 +1393,7 @@ where
                                         authentication_data,
                                     } => {
                                         state = Some(
-                                            complete_connect(
+                                            complete_connect_with_flapping(
                                                 &mut writer,
                                                 &connect_runtime,
                                                 connect,
@@ -1346,7 +1421,7 @@ where
                                 ) {
                                     Ok(principal) => {
                                         state = Some(
-                                            complete_connect(
+                                            complete_connect_with_flapping(
                                                 &mut writer,
                                                 &connect_runtime,
                                                 connect,
@@ -1431,7 +1506,7 @@ where
                                     authentication_data,
                                 } => {
                                     state = Some(
-                                        complete_connect(
+                                        complete_connect_with_flapping(
                                             &mut writer,
                                             &connect_runtime,
                                             pending.connect,
@@ -1703,6 +1778,26 @@ where
                             }
                             let current = state.as_ref().expect("state checked");
                             let packet_id = publish.packet_id;
+                            if publisher_is_banned(
+                                &broker,
+                                &current.client_id,
+                                current.publisher_username.as_deref(),
+                                current.peer_host,
+                            ) {
+                                broker
+                                    .metrics()
+                                    .dropped
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                write_publish_denied(
+                                    &mut writer,
+                                    current.version,
+                                    publish.qos,
+                                    packet_id,
+                                    DenyAction::Ignore,
+                                )
+                                .await?;
+                                continue;
+                            }
                             if !current
                                 .authorization
                                 .authorize_publish(&publish.topic, publish.qos, publish.retain)
@@ -1750,6 +1845,26 @@ where
                             }
                             let current = state.as_ref().expect("state checked");
                             let id = publish.packet_id.context("QoS2 packet missing id")?;
+                            if publisher_is_banned(
+                                &broker,
+                                &current.client_id,
+                                current.publisher_username.as_deref(),
+                                current.peer_host,
+                            ) {
+                                broker
+                                    .metrics()
+                                    .dropped
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                write_publish_denied(
+                                    &mut writer,
+                                    current.version,
+                                    publish.qos,
+                                    Some(id),
+                                    DenyAction::Ignore,
+                                )
+                                .await?;
+                                continue;
+                            }
                             if !current
                                 .authorization
                                 .authorize_publish(&publish.topic, publish.qos, publish.retain)
@@ -1780,7 +1895,19 @@ where
                         Packet::PubRel(id) => {
                             let current = state.as_ref().expect("state checked");
                             if let Some(publish) = qos2_pending.remove(&id) {
-                                broker.publish_from(Some(&current.client_id), publish);
+                                if publisher_is_banned(
+                                    &broker,
+                                    &current.client_id,
+                                    current.publisher_username.as_deref(),
+                                    current.peer_host,
+                                ) {
+                                    broker
+                                        .metrics()
+                                        .dropped
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                } else {
+                                    broker.publish_from(Some(&current.client_id), publish);
+                                }
                                 qos2_complete.insert(id);
                             }
                             write_packet(&mut writer, &Packet::PubComp(id), current.version).await?;
@@ -1984,6 +2111,59 @@ fn pack_outbound_topic_alias(packet: &mut Packet, state: &mut ConnectionState) {
     publish.topic_alias = Some(alias);
 }
 
+async fn complete_connect_with_flapping<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    runtime: &ConnectRuntime<'_>,
+    connect: Connect,
+    principal: Option<String>,
+    authentication_data: Option<bytes::Bytes>,
+) -> Result<ConnectionState> {
+    let state = complete_connect(writer, runtime, connect, principal, authentication_data).await?;
+    if let Some(detection) = runtime.broker.flapping_detector().detect(
+        &state.client_id,
+        runtime.peer_host,
+        &runtime.config.flapping_detect,
+    ) {
+        let now_epoch_ms = current_epoch_millis();
+        let now = now_epoch_ms / 1000;
+        let ban_time_ms = runtime.config.flapping_detect.ban_time_ms;
+        let ban_seconds = ban_time_ms.div_ceil(1000);
+        let Some(until) = now_epoch_ms
+            .checked_add(ban_time_ms)
+            .map(|until_epoch_ms| until_epoch_ms.div_ceil(1000))
+            .filter(|until| *until <= i64::MAX as u64)
+        else {
+            tracing::error!(client_id = %state.client_id, "flapping ban expiration is out of range");
+            return Ok(state);
+        };
+        let request = NewBan {
+            kind: BanKind::ClientId,
+            who: state.client_id.clone(),
+            by: "flapping detector".to_owned(),
+            reason: "flapping is detected".to_owned(),
+            at_epoch_s: now,
+            until_epoch_s: Some(until),
+        };
+        match runtime.broker.bans().create(request, now) {
+            Ok(_) => tracing::warn!(
+                client_id = %state.client_id,
+                peer_host = %detection.peer_host,
+                detect_count = detection.count,
+                elapsed_ms = detection.elapsed_ms,
+                ban_seconds,
+                "client flapping detected and automatically banned"
+            ),
+            Err(BanError::AlreadyExists) => {}
+            Err(error) => tracing::error!(
+                client_id = %state.client_id,
+                ?error,
+                "failed to create automatic flapping ban"
+            ),
+        }
+    }
+    Ok(state)
+}
+
 async fn complete_connect<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     runtime: &ConnectRuntime<'_>,
@@ -2021,6 +2201,7 @@ async fn complete_connect<W: AsyncWriteExt + Unpin>(
             }
         }
     }
+    let publisher_username = connect.username.clone();
     let (token, present) = runtime.broker.register_authorized_with_admin(
         &connect.client_id,
         authorization.context().principal.as_deref(),
@@ -2029,6 +2210,8 @@ async fn complete_connect<W: AsyncWriteExt + Unpin>(
             expiry_interval: connect.session_expiry_interval,
             receive_maximum: connect.receive_maximum,
             will: connect.will.clone(),
+            publisher_username: publisher_username.clone(),
+            publisher_peerhost: runtime.peer_host,
         },
         runtime.outbound.clone(),
         runtime.disconnect.clone(),
@@ -2039,6 +2222,8 @@ async fn complete_connect<W: AsyncWriteExt + Unpin>(
         client_id: connect.client_id.clone(),
         connection: token,
         version: connect.version,
+        publisher_username: publisher_username.clone(),
+        peer_host: runtime.peer_host,
         authorization: authorization.clone(),
         inbound_topic_aliases: inbound_topic_aliases.clone(),
         activity: runtime.data_activity.clone(),
@@ -2048,6 +2233,8 @@ async fn complete_connect<W: AsyncWriteExt + Unpin>(
         client_id: connect.client_id,
         token,
         version: connect.version,
+        publisher_username,
+        peer_host: runtime.peer_host,
         session_expiry_interval: connect.session_expiry_interval,
         keep_alive: connect.keep_alive,
         authentication_method: connect.authentication_method,
@@ -2074,6 +2261,17 @@ async fn complete_connect<W: AsyncWriteExt + Unpin>(
     Ok(state)
 }
 
+fn publisher_is_banned(
+    broker: &Broker,
+    client_id: &str,
+    username: Option<&str>,
+    peer_host: IpAddr,
+) -> bool {
+    broker
+        .bans()
+        .is_banned(client_id, username, peer_host, current_epoch_seconds())
+}
+
 fn connection_is_banned(runtime: &ConnectRuntime<'_>, connect: &Connect) -> bool {
     runtime.broker.bans().is_banned(
         &connect.client_id,
@@ -2092,10 +2290,16 @@ fn banned_connack_code(version: ProtocolVersion) -> u8 {
 }
 
 fn current_epoch_seconds() -> u64 {
+    current_epoch_millis() / 1000
+}
+
+fn current_epoch_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }
 
 async fn write_failed_connack<W: AsyncWriteExt + Unpin>(

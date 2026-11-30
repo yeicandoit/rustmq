@@ -5,6 +5,7 @@ pub mod broker;
 pub mod cluster;
 pub mod config;
 pub mod dashboard_users;
+pub mod flapping;
 pub mod management;
 pub mod management_api_keys;
 pub mod persistence;

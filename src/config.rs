@@ -17,6 +17,7 @@ pub struct Config {
     pub mqtt_quic: MqttQuicConfig,
     pub http: HttpConfig,
     pub management: ManagementConfig,
+    pub flapping_detect: FlappingConfig,
     pub auth: AuthConfig,
     pub authorization: AuthorizationConfig,
     pub persistence: PersistenceConfig,
@@ -81,6 +82,7 @@ pub struct ManagementConfig {
     pub enabled: bool,
     pub api_key: Option<String>,
     pub api_secret: Option<String>,
+    pub api_key_bootstrap_file: Option<PathBuf>,
     pub bearer_enabled: bool,
     pub dashboard_username: Option<String>,
     pub dashboard_password: Option<String>,
@@ -96,6 +98,7 @@ impl Default for ManagementConfig {
             enabled: false,
             api_key: None,
             api_secret: None,
+            api_key_bootstrap_file: None,
             bearer_enabled: false,
             dashboard_username: None,
             dashboard_password: None,
@@ -114,6 +117,10 @@ impl fmt::Debug for ManagementConfig {
             .field("enabled", &self.enabled)
             .field("api_key_configured", &self.api_key.is_some())
             .field("api_secret_configured", &self.api_secret.is_some())
+            .field(
+                "api_key_bootstrap_file_configured",
+                &self.api_key_bootstrap_file.is_some(),
+            )
             .field("bearer_enabled", &self.bearer_enabled)
             .field(
                 "dashboard_username_configured",
@@ -128,6 +135,26 @@ impl fmt::Debug for ManagementConfig {
             .field("max_page_limit", &self.max_page_limit)
             .field("max_body_bytes", &self.max_body_bytes)
             .finish()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct FlappingConfig {
+    pub enabled: bool,
+    pub window_time_ms: u64,
+    pub max_count: usize,
+    pub ban_time_ms: u64,
+}
+
+impl Default for FlappingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            window_time_ms: 60_000,
+            max_count: 15,
+            ban_time_ms: 5 * 60 * 1000,
+        }
     }
 }
 
@@ -281,6 +308,9 @@ impl Config {
         if let Ok(value) = std::env::var("RUSTMQ_MANAGEMENT_API_SECRET") {
             config.management.api_secret = Some(value);
         }
+        if let Some(value) = std::env::var_os("RUSTMQ_MANAGEMENT_API_KEY_BOOTSTRAP_FILE") {
+            config.management.api_key_bootstrap_file = Some(PathBuf::from(value));
+        }
         if let Ok(value) = std::env::var("RUSTMQ_MANAGEMENT_BEARER_ENABLED") {
             config.management.bearer_enabled =
                 value.parse().context("RUSTMQ_MANAGEMENT_BEARER_ENABLED")?;
@@ -308,6 +338,24 @@ impl Config {
         if let Ok(value) = std::env::var("RUSTMQ_MANAGEMENT_MAX_BODY_BYTES") {
             config.management.max_body_bytes =
                 value.parse().context("RUSTMQ_MANAGEMENT_MAX_BODY_BYTES")?;
+        }
+        if let Ok(value) = std::env::var("RUSTMQ_FLAPPING_DETECT_ENABLED") {
+            config.flapping_detect.enabled =
+                value.parse().context("RUSTMQ_FLAPPING_DETECT_ENABLED")?;
+        }
+        if let Ok(value) = std::env::var("RUSTMQ_FLAPPING_DETECT_WINDOW_TIME_MS") {
+            config.flapping_detect.window_time_ms = value
+                .parse()
+                .context("RUSTMQ_FLAPPING_DETECT_WINDOW_TIME_MS")?;
+        }
+        if let Ok(value) = std::env::var("RUSTMQ_FLAPPING_DETECT_MAX_COUNT") {
+            config.flapping_detect.max_count =
+                value.parse().context("RUSTMQ_FLAPPING_DETECT_MAX_COUNT")?;
+        }
+        if let Ok(value) = std::env::var("RUSTMQ_FLAPPING_DETECT_BAN_TIME_MS") {
+            config.flapping_detect.ban_time_ms = value
+                .parse()
+                .context("RUSTMQ_FLAPPING_DETECT_BAN_TIME_MS")?;
         }
         if let Ok(value) = std::env::var("RUSTMQ_MQTT_TLS_ENABLED") {
             config.mqtt_tls.enabled = value.parse().context("RUSTMQ_MQTT_TLS_ENABLED")?;
@@ -432,8 +480,19 @@ impl Config {
         if let Ok(value) = std::env::var("RUSTMQ_NODE_ID") {
             config.node.id = value;
         }
+        config.validate_flapping()?;
         config.validate_management()?;
         Ok(config)
+    }
+
+    pub fn validate_flapping(&self) -> Result<()> {
+        if self.flapping_detect.window_time_ms == 0 {
+            anyhow::bail!("flapping_detect window_time_ms must be greater than zero");
+        }
+        if self.flapping_detect.ban_time_ms == 0 {
+            anyhow::bail!("flapping_detect ban_time_ms must be greater than zero");
+        }
+        Ok(())
     }
 
     pub fn validate_management(&self) -> Result<()> {
@@ -457,6 +516,14 @@ impl Config {
         }
         if api_key.len() > 1024 || api_secret.len() > 1024 {
             anyhow::bail!("management api_key and api_secret must not exceed 1024 bytes");
+        }
+        if self
+            .management
+            .api_key_bootstrap_file
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            anyhow::bail!("management api_key_bootstrap_file must not be empty");
         }
         if self.management.bearer_enabled {
             let (Some(username), Some(password)) = (

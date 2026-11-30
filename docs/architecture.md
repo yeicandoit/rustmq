@@ -44,7 +44,15 @@ The intended P1 control plane is:
 4. Rendezvous hashing maps session/topic partitions to owners. Ownership epochs come from Raft to fence stale owners.
 5. QUIC (`quinn`) is preferred for multiplexed inter-node publish forwarding; `tonic` remains suitable for lower-rate control RPC and administration. The client-facing MQTT QUIC listener now uses Quinn, but that does not implement this inter-node forwarding protocol.
 
-OpenRaft/RocksDB/SWIM remain intentionally absent until a complete replication path consumes them. Quinn is now an active dependency for the client-facing MQTT QUIC listener, not evidence of multi-node forwarding or replication.
+The metadata-group storage foundation now exists but is not connected to production listeners. Its RocksDB durability policy is deliberately fail-closed:
+
+- every acknowledged Raft log, vote, committed index, state-machine, membership, or snapshot mutation uses WAL with synchronous full `fsync`;
+- startup uses absolute-consistency WAL recovery, paranoid checks, CRC32c table checksums, and a full checksum scan of every column family;
+- startup rejects unknown column families, keys, malformed serialized consensus records, invalid snapshots, and data in the unused default column family;
+- RocksDB's directory `LOCK` provides single-process ownership for the lifetime of the store handle;
+- the first runtime I/O or persisted-record decoding failure is latched across cloned log/state-machine handles, and later reads and writes return an error instead of serving partial state.
+
+OpenRaft/RocksDB/SWIM remain intentionally absent from the running broker until a complete replication path consumes them. Quinn is now an active dependency for the client-facing MQTT QUIC listener, not evidence of multi-node forwarding or replication.
 
 ## Consistency boundaries
 

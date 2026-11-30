@@ -11,7 +11,7 @@ use axum::{
         rejection::{JsonRejection, QueryRejection},
         DefaultBodyLimit, Extension, Path, Query, Request, State,
     },
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -42,7 +42,7 @@ use crate::{
         DashboardIdentity, DashboardUserCatalog, DashboardUserError, DashboardUserView,
         ManagementRole,
     },
-    management_api_keys::{valid_api_key_name, ApiKeyCatalog, ApiKeyError, ApiKeyView},
+    management_api_keys::{valid_api_key_name, ApiKeyCatalog, ApiKeyError, ApiKeyRole, ApiKeyView},
     protocol::Publish,
     topic::{parse_filter, topic_matches, validate_topic_name},
 };
@@ -438,7 +438,9 @@ pub fn router(state: ApiState, enabled: bool) -> Router {
 
 #[derive(Clone)]
 enum AuthIdentity {
-    Basic,
+    Basic {
+        role: ApiKeyRole,
+    },
     Bearer {
         key: [u8; BEARER_TOKEN_BYTES],
         owner: Arc<str>,
@@ -452,8 +454,33 @@ async fn require_auth(
     next: Next,
 ) -> Result<Response, ApiError> {
     let identity = authenticate(&auth, request.headers().get(header::AUTHORIZATION))?;
+    authorize_role(&identity, request.method(), request.uri().path())?;
     request.extensions_mut().insert(identity);
     Ok(next.run(request).await)
+}
+
+fn authorize_role(identity: &AuthIdentity, method: &Method, path: &str) -> Result<(), ApiError> {
+    let allowed = match identity {
+        AuthIdentity::Bearer { .. }
+        | AuthIdentity::Basic {
+            role: ApiKeyRole::Administrator,
+        } => true,
+        AuthIdentity::Basic {
+            role: ApiKeyRole::Viewer,
+        } => method == Method::GET || method == Method::HEAD,
+        AuthIdentity::Basic {
+            role: ApiKeyRole::Publisher,
+        } => *method == Method::POST && matches!(path, "/api/v5/publish" | "/api/v5/publish/bulk"),
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            "The API key role is not permitted to call this endpoint",
+        ))
+    }
 }
 
 fn authenticate(
@@ -500,20 +527,25 @@ fn authenticate(
         };
         let static_valid = auth.basic.verify(&decoded);
         let (api_key, secret_with_separator) = decoded.split_at(separator);
-        let dynamic_valid = std::str::from_utf8(api_key).is_ok_and(|api_key| {
+        let dynamic_role = std::str::from_utf8(api_key).ok().and_then(|api_key| {
             auth.api_keys.authorize(
                 api_key,
                 &secret_with_separator[1..],
                 current_epoch_seconds(),
             )
         });
-        if !(static_valid | dynamic_valid) {
+        let role = if static_valid {
+            Some(ApiKeyRole::Administrator)
+        } else {
+            dynamic_role
+        };
+        let Some(role) = role else {
             return Err(ApiError::unauthorized(
                 "BAD_API_KEY_OR_SECRET",
                 "Bad API key or secret",
             ));
-        }
-        return Ok(AuthIdentity::Basic);
+        };
+        return Ok(AuthIdentity::Basic { role });
     }
 
     if scheme.eq_ignore_ascii_case("bearer") {
@@ -758,7 +790,7 @@ fn require_bearer_admin(identity: &AuthIdentity) -> Result<(), ApiError> {
             role: ManagementRole::Administrator,
             ..
         } => Ok(()),
-        AuthIdentity::Basic => Err(ApiError::unauthorized(
+        AuthIdentity::Basic { .. } => Err(ApiError::unauthorized(
             "API_KEY_NOT_ALLOW",
             "API key authentication cannot manage Dashboard users; use a Bearer token",
         )),
@@ -800,6 +832,7 @@ struct CreateApiKeyRequest {
     #[serde(default = "default_enabled")]
     enable: bool,
     expired_at: Option<ApiKeyExpiration>,
+    role: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -808,6 +841,7 @@ struct UpdateApiKeyRequest {
     desc: Option<String>,
     enable: Option<bool>,
     expired_at: Option<ApiKeyExpiration>,
+    role: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -821,6 +855,7 @@ struct ApiKeyResponse {
     desc: String,
     enable: bool,
     expired: bool,
+    role: String,
 }
 
 async fn list_api_keys(
@@ -846,6 +881,7 @@ async fn create_api_key(
     require_bearer_for_api_keys(&identity)?;
     let Json(request) = json_body(body)?;
     let expired_at = parse_api_key_expiration(request.expired_at)?;
+    let role = parse_api_key_role(request.role.as_deref())?;
     let (record, secret) = state
         .auth
         .api_keys
@@ -855,6 +891,7 @@ async fn create_api_key(
             request.enable,
             expired_at,
             current_epoch_seconds(),
+            role,
         )
         .map_err(map_api_key_error)?;
     Ok(Json(api_key_response(record, Some(secret))?))
@@ -885,10 +922,15 @@ async fn update_api_key(
     validate_api_key_path(&name)?;
     let Json(request) = json_body(body)?;
     let expired_at = parse_api_key_expiration(request.expired_at)?;
+    let role = request
+        .role
+        .as_deref()
+        .map(|role| parse_api_key_role(Some(role)))
+        .transpose()?;
     let record = state
         .auth
         .api_keys
-        .update(&name, request.desc, request.enable, expired_at)
+        .update(&name, request.desc, request.enable, expired_at, role)
         .map_err(map_api_key_error)?;
     Ok(Json(api_key_response(record, None)?))
 }
@@ -931,6 +973,11 @@ fn default_enabled() -> bool {
     true
 }
 
+fn parse_api_key_role(role: Option<&str>) -> Result<ApiKeyRole, ApiError> {
+    let role = role.unwrap_or("administrator");
+    ApiKeyRole::parse(role).ok_or_else(|| map_api_key_error(ApiKeyError::InvalidRole))
+}
+
 fn parse_api_key_expiration(expiration: Option<ApiKeyExpiration>) -> Result<Option<u64>, ApiError> {
     match expiration {
         None => Ok(None),
@@ -967,6 +1014,7 @@ fn api_key_response(
         desc: record.description,
         enable: record.enable,
         expired,
+        role: record.role.as_str().to_owned(),
     })
 }
 
@@ -995,6 +1043,9 @@ fn map_api_key_error(error: ApiKeyError) -> ApiError {
         ApiKeyError::InvalidName => ApiError::bad_request(
             "Name must match ^[A-Za-z]+[A-Za-z0-9-_]*$ and be at most 256 bytes",
         ),
+        ApiKeyError::InvalidRole => {
+            ApiError::bad_request("API key role must be administrator, viewer, or publisher")
+        }
         ApiKeyError::AlreadyExists => {
             ApiError::bad_request("API key name or generated key already exists")
         }

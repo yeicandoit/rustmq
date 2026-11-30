@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     fs,
+    net::IpAddr,
     sync::{mpsc, Arc, Mutex},
     thread,
 };
@@ -18,8 +19,8 @@ use crate::{
     topic::parse_filter,
 };
 
-pub const SCHEMA_VERSION: u32 = 5;
-const PREVIOUS_SCHEMA_VERSIONS: [u32; 3] = [2, 3, 4];
+pub const SCHEMA_VERSION: u32 = 7;
+const PREVIOUS_SCHEMA_VERSIONS: [u32; 5] = [2, 3, 4, 5, 6];
 
 const SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("sessions");
 const RETAINED: TableDefinition<&str, &[u8]> = TableDefinition::new("retained");
@@ -103,6 +104,8 @@ pub struct PersistentWillMessage {
 pub struct PersistentActiveWill {
     pub generation: u64,
     pub owner: u64,
+    pub publisher_username: Option<String>,
+    pub publisher_peerhost: String,
     pub will: PersistentWillMessage,
 }
 
@@ -138,6 +141,8 @@ pub struct PersistentPendingWill {
     pub revision: u64,
     pub generation: u64,
     pub principal: Option<String>,
+    pub publisher_username: Option<String>,
+    pub publisher_peerhost: String,
     pub will: PersistentWillMessage,
     pub fire_at_epoch_ms: u64,
     pub firing: bool,
@@ -155,6 +160,8 @@ pub struct PersistentApiKey {
     pub expired_at_epoch_s: Option<u64>,
     pub created_at_epoch_s: u64,
     pub description: String,
+    pub role: String,
+    pub bootstrap: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -472,14 +479,14 @@ fn initialize_schema(database: &Database) -> Result<()> {
     let mut transaction = database.begin_write().context("begin schema transaction")?;
     transaction.set_durability(Durability::Immediate);
     {
-        let sessions = transaction
+        let mut sessions = transaction
             .open_table(SESSIONS)
             .context("open sessions table")?;
         let retained = transaction
             .open_table(RETAINED)
             .context("open retained table")?;
-        let wills = transaction.open_table(WILLS).context("open wills table")?;
-        let api_keys = transaction
+        let mut wills = transaction.open_table(WILLS).context("open wills table")?;
+        let mut api_keys = transaction
             .open_table(API_KEYS)
             .context("open API keys table")?;
         let bans = transaction.open_table(BANS).context("open bans table")?;
@@ -498,7 +505,7 @@ fn initialize_schema(database: &Database) -> Result<()> {
                 if stored == SCHEMA_VERSION {
                     // Current schema needs no migration.
                 } else if PREVIOUS_SCHEMA_VERSIONS.contains(&stored) {
-                    if !dashboard_users.is_empty()? {
+                    if stored < 5 && !dashboard_users.is_empty()? {
                         bail!("pre-v5 database unexpectedly contains Dashboard user records");
                     }
                     if stored < 4 && !bans.is_empty()? {
@@ -506,6 +513,111 @@ fn initialize_schema(database: &Database) -> Result<()> {
                     }
                     if stored == 2 && !api_keys.is_empty()? {
                         bail!("schema v2 database unexpectedly contains API key records");
+                    }
+                    if stored < 6 {
+                        let mut migrated_api_keys = Vec::new();
+                        for item in api_keys
+                            .iter()
+                            .context("iterate API keys for v6 migration")?
+                        {
+                            let (key, value) = item.context("read API key for v6 migration")?;
+                            let mut record: serde_json::Value =
+                                serde_json::from_slice(value.value()).with_context(|| {
+                                    format!("decode API key {} for v6 migration", key.value())
+                                })?;
+                            let object = record.as_object_mut().ok_or_else(|| {
+                                anyhow::anyhow!("API key {} is not an object", key.value())
+                            })?;
+                            if object.contains_key("role") || object.contains_key("bootstrap") {
+                                bail!(
+                                    "pre-v6 API key {} unexpectedly contains v6 fields",
+                                    key.value()
+                                );
+                            }
+                            object.insert(
+                                "role".to_owned(),
+                                serde_json::Value::String("administrator".to_owned()),
+                            );
+                            object.insert("bootstrap".to_owned(), serde_json::Value::Bool(false));
+                            migrated_api_keys
+                                .push((key.value().to_owned(), serde_json::to_vec(&record)?));
+                        }
+                        for (key, value) in migrated_api_keys {
+                            api_keys.insert(key.as_str(), value.as_slice())?;
+                        }
+                    }
+                    let mut migrated_sessions = Vec::new();
+                    for item in sessions
+                        .iter()
+                        .context("iterate sessions for v7 migration")?
+                    {
+                        let (key, value) = item.context("read session for v7 migration")?;
+                        let mut record: serde_json::Value = serde_json::from_slice(value.value())
+                            .with_context(|| {
+                            format!("decode session {} for v7 migration", key.value())
+                        })?;
+                        let object = record.as_object_mut().ok_or_else(|| {
+                            anyhow::anyhow!("session {} is not an object", key.value())
+                        })?;
+                        let username = object
+                            .get("principal")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        if let Some(active) = object
+                            .get_mut("active_will")
+                            .and_then(serde_json::Value::as_object_mut)
+                        {
+                            if active.contains_key("publisher_username")
+                                || active.contains_key("publisher_peerhost")
+                            {
+                                bail!(
+                                    "pre-v7 session {} unexpectedly contains v7 Will fields",
+                                    key.value()
+                                );
+                            }
+                            active.insert("publisher_username".to_owned(), username);
+                            active.insert(
+                                "publisher_peerhost".to_owned(),
+                                serde_json::Value::String("0.0.0.0".to_owned()),
+                            );
+                            migrated_sessions
+                                .push((key.value().to_owned(), serde_json::to_vec(&record)?));
+                        }
+                    }
+                    for (key, value) in migrated_sessions {
+                        sessions.insert(key.as_str(), value.as_slice())?;
+                    }
+                    let mut migrated_wills = Vec::new();
+                    for item in wills.iter().context("iterate Wills for v7 migration")? {
+                        let (key, value) = item.context("read Will for v7 migration")?;
+                        let mut record: serde_json::Value = serde_json::from_slice(value.value())
+                            .with_context(|| {
+                            format!("decode Will {} for v7 migration", key.value())
+                        })?;
+                        let object = record.as_object_mut().ok_or_else(|| {
+                            anyhow::anyhow!("Will {} is not an object", key.value())
+                        })?;
+                        if object.contains_key("publisher_username")
+                            || object.contains_key("publisher_peerhost")
+                        {
+                            bail!(
+                                "pre-v7 Will {} unexpectedly contains v7 fields",
+                                key.value()
+                            );
+                        }
+                        let username = object
+                            .get("principal")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        object.insert("publisher_username".to_owned(), username);
+                        object.insert(
+                            "publisher_peerhost".to_owned(),
+                            serde_json::Value::String("0.0.0.0".to_owned()),
+                        );
+                        migrated_wills.push((key.value().to_owned(), serde_json::to_vec(&record)?));
+                    }
+                    for (key, value) in migrated_wills {
+                        wills.insert(key.as_str(), value.as_slice())?;
                     }
                     let encoded = serde_json::to_vec(&SCHEMA_VERSION)?;
                     meta.insert(SCHEMA_KEY, encoded.as_slice())?;
@@ -692,6 +804,10 @@ fn validate_snapshot(snapshot: &StoreSnapshot, revisions: &HashMap<String, u64>)
             bail!("persisted Will key/client mismatch for {client_id}");
         }
         validate_generation(record.generation, "pending Will generation")?;
+        validate_publisher_identity(
+            record.publisher_username.as_deref(),
+            &record.publisher_peerhost,
+        )?;
         validate_will(&record.will)?;
     }
     if snapshot.api_keys.len() > MAX_API_KEYS {
@@ -788,6 +904,10 @@ fn validate_session(client_id: &str, record: &PersistentSession) -> Result<()> {
             if active.owner != owner {
                 bail!("persisted session {client_id} has an active Will owner mismatch");
             }
+            validate_publisher_identity(
+                active.publisher_username.as_deref(),
+                &active.publisher_peerhost,
+            )?;
             validate_will(&active.will)?;
         }
         (None, _) => {}
@@ -839,6 +959,19 @@ fn validate_publish(publish: &PersistentPublish, context: &str) -> Result<()> {
         || publish.subscription_identifiers.contains(&0)
     {
         bail!("invalid {context} QoS, packet id, or subscription identifier");
+    }
+    Ok(())
+}
+
+fn validate_publisher_identity(username: Option<&str>, peerhost: &str) -> Result<()> {
+    if username.is_some_and(|username| username.as_bytes().contains(&0)) {
+        bail!("persisted Will publisher username contains NUL");
+    }
+    let parsed = peerhost
+        .parse::<IpAddr>()
+        .context("invalid persisted Will publisher peerhost")?;
+    if parsed.to_string() != peerhost {
+        bail!("persisted Will publisher peerhost is not canonical");
     }
     Ok(())
 }

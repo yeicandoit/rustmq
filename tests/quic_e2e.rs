@@ -1,7 +1,12 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use quinn::{crypto::rustls::QuicClientConfig, Endpoint};
-use rustmq::{broker::Broker, config::Config, server::spawn};
+use rustmq::{
+    banned::{BanKind, NewBan},
+    broker::Broker,
+    config::Config,
+    server::spawn,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -768,5 +773,67 @@ async fn quic_does_not_issue_early_data_ticket_when_0rtt_is_disabled() {
         "disabled 0-RTT must not issue an early-data-capable session"
     );
 
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn banned_quic_data_stream_publisher_is_filtered() {
+    let fixture = quic_config();
+    let broker = Broker::new();
+    let inspection = broker.clone();
+    let running = spawn(fixture.config, broker).await.unwrap();
+    let quic_address = running.mqtt_quic_addr.expect("QUIC listener address");
+    let (_endpoint, connection) = connect_quic(quic_address, &fixture.certificate_der).await;
+    let (mut control_send, mut control_receive) = connection.open_bi().await.unwrap();
+    control_send
+        .write_all(&connect_packet("banned-quic-publisher"))
+        .await
+        .unwrap();
+    assert_eq!(read_packet(&mut control_receive).await, [0x20, 2, 0, 0]);
+
+    let mut subscriber = TcpStream::connect(running.mqtt_addr).await.unwrap();
+    subscriber
+        .write_all(&connect_packet("quic-ban-observer"))
+        .await
+        .unwrap();
+    read_packet(&mut subscriber).await;
+    subscriber
+        .write_all(&subscribe_packet(1, "quic/banned"))
+        .await
+        .unwrap();
+    read_packet(&mut subscriber).await;
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    inspection
+        .bans()
+        .create(
+            NewBan {
+                kind: BanKind::ClientIdRegex,
+                who: "^banned-quic-".to_owned(),
+                by: "test".to_owned(),
+                reason: "filter QUIC publisher".to_owned(),
+                at_epoch_s: now,
+                until_epoch_s: Some(now + 30),
+            },
+            now,
+        )
+        .unwrap();
+
+    let (mut data_send, mut data_receive) = connection.open_bi().await.unwrap();
+    data_send
+        .write_all(&publish_qos1(11, "quic/banned", b"denied"))
+        .await
+        .unwrap();
+    assert_eq!(read_packet(&mut data_receive).await, [0x40, 2, 0, 11]);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), read_packet(&mut subscriber))
+            .await
+            .is_err()
+    );
+
+    connection.close(0_u32.into(), b"done");
     running.shutdown().await.unwrap();
 }
