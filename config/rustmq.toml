@@ -55,6 +55,12 @@ max_body_bytes = 1048576
 # Prefer RUSTMQ_MANAGEMENT_API_KEY and RUSTMQ_MANAGEMENT_API_SECRET in production.
 # api_key = "dashboard"
 # api_secret = "change-me"
+# Optional startup API keys, one per non-empty line as API_KEY:SECRET[:ROLE]. Roles
+# are administrator (default), viewer (GET/HEAD only), and publisher (publish APIs
+# only). The complete file is validated before any key is installed; a missing or
+# malformed configured file fails startup. Later duplicate API_KEY lines win.
+# Prefer RUSTMQ_MANAGEMENT_API_KEY_BOOTSTRAP_FILE in production.
+# api_key_bootstrap_file = "/run/secrets/rustmq-api-keys"
 # Optional EMQX-style Dashboard users and Bearer sessions. The configured pair
 # bootstraps the protected default administrator only when that username is absent;
 # API password changes are not overwritten on restart. Usernames accept ASCII letters,
@@ -74,6 +80,20 @@ bearer_max_tokens = 10000
 # The management listener is plain HTTP. Bind it to loopback or place it behind a
 # TLS reverse proxy; never expose reusable credentials or Bearer tokens over an
 # untrusted network.
+
+[flapping_detect]
+# Count successful MQTT CONNECTs per Client ID. Reaching max_count inside
+# window_time_ms creates an exact clientid ban through the normal ban catalog.
+# The triggering connection remains online; later connections receive MQTT 5 0x8A
+# (or MQTT 3 code 5) until ban_time_ms expires. Counters are process-local and
+# bounded; generated bans are restart-durable when persistence is enabled.
+enabled = false
+window_time_ms = 60000
+max_count = 15
+ban_time_ms = 300000
+# Environment overrides: RUSTMQ_FLAPPING_DETECT_ENABLED,
+# RUSTMQ_FLAPPING_DETECT_WINDOW_TIME_MS, RUSTMQ_FLAPPING_DETECT_MAX_COUNT, and
+# RUSTMQ_FLAPPING_DETECT_BAN_TIME_MS.
 
 [auth]
 # Set both values to require static credentials. The same pair supports classic

@@ -23,7 +23,7 @@ Default endpoints:
 - Protected EMQX-style core management API: `/api/v5/*` when `[management].enabled = true`
 - Prometheus: `http://127.0.0.1:18083/metrics`
 
-Override configuration with `RUSTMQ_CONFIG`, `RUSTMQ_MQTT_BIND`, `RUSTMQ_MQTT_TLS_ENABLED`, `RUSTMQ_MQTT_TLS_BIND`, `RUSTMQ_MQTT_TLS_CERTFILE`, `RUSTMQ_MQTT_TLS_KEYFILE`, `RUSTMQ_MQTT_TLS_VERIFY_PEER`, `RUSTMQ_MQTT_TLS_CACERTFILE`, `RUSTMQ_MQTT_WS_ENABLED`, `RUSTMQ_MQTT_WS_BIND`, `RUSTMQ_MQTT_WS_PATH`, `RUSTMQ_MQTT_QUIC_ENABLED`, `RUSTMQ_MQTT_QUIC_BIND`, `RUSTMQ_MQTT_QUIC_CERTFILE`, `RUSTMQ_MQTT_QUIC_KEYFILE`, `RUSTMQ_MQTT_QUIC_VERIFY_PEER`, `RUSTMQ_MQTT_QUIC_CACERTFILE`, `RUSTMQ_MQTT_QUIC_ENABLE_0RTT`, `RUSTMQ_MQTT_QUIC_MIGRATION_ENABLED`, `RUSTMQ_MQTT_QUIC_PEER_BIDI_STREAM_COUNT`, `RUSTMQ_MQTT_QUIC_IDLE_TIMEOUT_MS`, `RUSTMQ_HTTP_BIND`, `RUSTMQ_MANAGEMENT_ENABLED`, `RUSTMQ_MANAGEMENT_API_KEY`, `RUSTMQ_MANAGEMENT_API_SECRET`, `RUSTMQ_MANAGEMENT_BEARER_ENABLED`, `RUSTMQ_MANAGEMENT_DASHBOARD_USERNAME`, `RUSTMQ_MANAGEMENT_DASHBOARD_PASSWORD`, `RUSTMQ_MANAGEMENT_BEARER_TOKEN_TTL_MS`, `RUSTMQ_MANAGEMENT_BEARER_MAX_TOKENS`, `RUSTMQ_MANAGEMENT_MAX_PAGE_LIMIT`, `RUSTMQ_MANAGEMENT_MAX_BODY_BYTES`, `RUSTMQ_MAX_PACKET_SIZE`, `RUSTMQ_MAX_TOPIC_ALIAS`, `RUSTMQ_INFLIGHT_LIMIT`, `RUSTMQ_OFFLINE_QUEUE_LIMIT`, `RUSTMQ_RETRY_INTERVAL_MS`, `RUSTMQ_USERNAME`, `RUSTMQ_PASSWORD`, `RUSTMQ_PERSISTENCE_ENABLED`, `RUSTMQ_PERSISTENCE_PATH`, `RUSTMQ_PERSISTENCE_SYNC`, `RUSTMQ_PERSISTENCE_WRITER_QUEUE_CAPACITY`, and `RUSTMQ_NODE_ID`.
+Override configuration with `RUSTMQ_CONFIG`, `RUSTMQ_MQTT_BIND`, `RUSTMQ_MQTT_TLS_ENABLED`, `RUSTMQ_MQTT_TLS_BIND`, `RUSTMQ_MQTT_TLS_CERTFILE`, `RUSTMQ_MQTT_TLS_KEYFILE`, `RUSTMQ_MQTT_TLS_VERIFY_PEER`, `RUSTMQ_MQTT_TLS_CACERTFILE`, `RUSTMQ_MQTT_WS_ENABLED`, `RUSTMQ_MQTT_WS_BIND`, `RUSTMQ_MQTT_WS_PATH`, `RUSTMQ_MQTT_QUIC_ENABLED`, `RUSTMQ_MQTT_QUIC_BIND`, `RUSTMQ_MQTT_QUIC_CERTFILE`, `RUSTMQ_MQTT_QUIC_KEYFILE`, `RUSTMQ_MQTT_QUIC_VERIFY_PEER`, `RUSTMQ_MQTT_QUIC_CACERTFILE`, `RUSTMQ_MQTT_QUIC_ENABLE_0RTT`, `RUSTMQ_MQTT_QUIC_MIGRATION_ENABLED`, `RUSTMQ_MQTT_QUIC_PEER_BIDI_STREAM_COUNT`, `RUSTMQ_MQTT_QUIC_IDLE_TIMEOUT_MS`, `RUSTMQ_HTTP_BIND`, `RUSTMQ_MANAGEMENT_ENABLED`, `RUSTMQ_MANAGEMENT_API_KEY`, `RUSTMQ_MANAGEMENT_API_SECRET`, `RUSTMQ_MANAGEMENT_API_KEY_BOOTSTRAP_FILE`, `RUSTMQ_MANAGEMENT_BEARER_ENABLED`, `RUSTMQ_MANAGEMENT_DASHBOARD_USERNAME`, `RUSTMQ_MANAGEMENT_DASHBOARD_PASSWORD`, `RUSTMQ_MANAGEMENT_BEARER_TOKEN_TTL_MS`, `RUSTMQ_MANAGEMENT_BEARER_MAX_TOKENS`, `RUSTMQ_MANAGEMENT_MAX_PAGE_LIMIT`, `RUSTMQ_MANAGEMENT_MAX_BODY_BYTES`, `RUSTMQ_FLAPPING_DETECT_ENABLED`, `RUSTMQ_FLAPPING_DETECT_WINDOW_TIME_MS`, `RUSTMQ_FLAPPING_DETECT_MAX_COUNT`, `RUSTMQ_FLAPPING_DETECT_BAN_TIME_MS`, `RUSTMQ_MAX_PACKET_SIZE`, `RUSTMQ_MAX_TOPIC_ALIAS`, `RUSTMQ_INFLIGHT_LIMIT`, `RUSTMQ_OFFLINE_QUEUE_LIMIT`, `RUSTMQ_RETRY_INTERVAL_MS`, `RUSTMQ_USERNAME`, `RUSTMQ_PASSWORD`, `RUSTMQ_PERSISTENCE_ENABLED`, `RUSTMQ_PERSISTENCE_PATH`, `RUSTMQ_PERSISTENCE_SYNC`, `RUSTMQ_PERSISTENCE_WRITER_QUEUE_CAPACITY`, and `RUSTMQ_NODE_ID`.
 
 ### Management API
 
@@ -35,6 +35,8 @@ curl -u 'dashboard:change-me' -H 'content-type: application/json' \
   -d '{"topic":"admin/notice","payload":"hello","qos":1}' \
   'http://127.0.0.1:18083/api/v5/publish'
 ```
+
+`management.api_key_bootstrap_file` adds startup credentials using one `API_KEY:SECRET[:ROLE]` entry per non-empty line. `administrator` is the default and can call all ordinary protected APIs, `viewer` can call only GET/HEAD routes, and `publisher` can call only `/api/v5/publish` and `/api/v5/publish/bulk`. The parser validates the whole file before installing any entry, the last duplicate API key wins, and a missing or malformed configured file fails startup. Bootstrap and dynamically created keys are persisted with their roles when persistence is enabled. Basic credentials still cannot manage Dashboard users, API keys, or logout regardless of role.
 
 For EMQX-style Dashboard sessions, also enable `bearer_enabled` and configure `dashboard_username` and `dashboard_password`. These values bootstrap the protected default administrator only when that username does not already exist; later API password changes are not overwritten on restart. Dashboard passwords must be 8–64 ASCII bytes and contain characters from at least two of the letter, number, and special-character groups. Login is public and returns a random 256-bit opaque token:
 
@@ -55,7 +57,7 @@ curl -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   'http://127.0.0.1:18083/api/v5/users'
 ```
 
-A Bearer session can create up to 100 dynamic API keys. The secret appears only in the create response; list, get, and update never return it. Dynamic keys can authenticate other protected APIs with Basic, but static or dynamic Basic credentials cannot manage `/api/v5/api_key` itself:
+A Bearer session can create up to 100 dynamic API keys. The secret appears only in the create response; list, get, and update never return it. Create/update accepts `role` as `administrator`, `viewer`, or `publisher`, with `administrator` as the default. Dynamic keys can authenticate other protected APIs according to that role, but static or dynamic Basic credentials cannot manage `/api/v5/api_key` itself:
 
 ```bash
 curl -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
@@ -70,6 +72,10 @@ curl -u 'dashboard:change-me' -H 'content-type: application/json' \
   -d '{"as":"clientid_re","who":"^blocked-","reason":"maintenance"}' \
   'http://127.0.0.1:18083/api/v5/banned'
 ```
+
+Optional `[flapping_detect]` protection counts successful MQTT CONNECTs by Client ID across TCP, TLS, WebSocket, and QUIC control streams. When `max_count` occurs inside `window_time_ms`, RustMQ creates an exact client ID ban with source `flapping detector`; the triggering connection stays online, while later attempts receive MQTT 5 reason `0x8A` or MQTT 3 code 5 until `ban_time_ms` expires. Detection counters are bounded and process-local. Generated bans use the existing Immediate persistence path and survive restart when persistence is enabled.
+
+Already connected publishers are rechecked against all exact, regex, and CIDR ban rules before retained storage, QoS 2 staging, or routing. QoS 2 is checked again at PUBREL, so a ban installed during the handshake suppresses the staged message. Banned QoS 0 messages are dropped; QoS 1/2 receive their normal protocol completion without message routing. Wills are checked when they actually fire, including delayed Wills restored after restart and administrative kickout. Schema v7 persists the Will publisher's original CONNECT username and peer host for those checks.
 
 `/status`, `/api/v5/status`, and `/api/v5/login` are public; the remaining `/api/v5` router, including unknown-path fallbacks and method-not-allowed responses, requires Basic or Bearer authentication. Bearer sessions use a sliding lifetime configured by `bearer_token_ttl_ms`, are capped by `bearer_max_tokens`, and are process-local, so restart invalidates them. Dashboard users use a local `DashMap` and are restart-durable when persistence is enabled. The listener is HTTP-only, so bind it to loopback or put it behind a TLS reverse proxy before using reusable credentials or tokens. Pagination defaults to `page=1&limit=100`; clients, subscriptions, and retained handlers build only bounded owned snapshots, reject arithmetic overflow with 400, and return `503 RESOURCE_LIMIT` when the filtered snapshot exceeds `management.max_page_limit` or all four snapshot slots remain busy. JSON bodies and decoded publish payloads are capped by `management.max_body_bytes`.
 
@@ -94,7 +100,7 @@ To enable MQTT over QUIC, set `[mqtt_quic].enabled = true` and provide PEM certi
 - MQTT 5 No Local, Retain As Published, Retain Handling, Subscription Identifier, bidirectional Topic Alias, Session Expiry (CONNECT/DISCONNECT), Receive Maximum, and Message Expiry
 - in-memory state by default; optional single-node redb durability for control-target retained messages, sessions, subscriptions, outbound inflight/offline queues, pending Wills, dynamic management API keys, MQTT bans, and Dashboard users
 - duplicate-client takeover, Will Delay/cancellation/expiry, 1.5× keepalive, packet-size limit
-- bounded per-client, inflight, and offline queues; static optional authentication, metrics, status
+- bounded per-client, inflight, offline, and flapping-detection state; optional automatic expiring client-ID bans; static optional authentication, metrics, status
 - SIGINT/SIGTERM graceful shutdown including established connections
 
 ## Quality gates

@@ -1,6 +1,7 @@
 use std::{
     collections::{hash_map::DefaultHasher, HashMap, VecDeque},
     hash::{Hash, Hasher},
+    net::{IpAddr, Ipv4Addr},
     sync::{
         atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
         Arc, Mutex, MutexGuard,
@@ -21,6 +22,7 @@ use crate::{
     banned::BanCatalog,
     config::{Config, PersistenceConfig},
     dashboard_users::DashboardUserCatalog,
+    flapping::FlappingDetector,
     management_api_keys::ApiKeyCatalog,
     persistence::{
         open_store, DurableStore, PersistentActiveWill, PersistentApiKey, PersistentBan,
@@ -97,12 +99,30 @@ pub struct ConnectionOptions {
     pub expiry_interval: u32,
     pub receive_maximum: u16,
     pub will: Option<Will>,
+    pub publisher_username: Option<String>,
+    pub publisher_peerhost: IpAddr,
+}
+
+#[derive(Clone, Debug)]
+struct PublisherIdentity {
+    username: Option<String>,
+    peerhost: IpAddr,
+}
+
+impl PublisherIdentity {
+    fn fallback(username: Option<String>) -> Self {
+        Self {
+            username,
+            peerhost: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 struct ActiveWill {
     generation: u64,
     owner: u64,
+    publisher: PublisherIdentity,
     will: Will,
 }
 
@@ -254,6 +274,7 @@ struct BrokerInner {
     store: Arc<dyn DurableStore>,
     api_keys: ApiKeyCatalog,
     bans: BanCatalog,
+    flapping_detector: FlappingDetector,
     dashboard_users: DashboardUserCatalog,
     shutting_down: AtomicBool,
     will_execution: Mutex<()>,
@@ -265,6 +286,7 @@ struct PendingWill {
     generation: u64,
     will: Will,
     principal: Option<String>,
+    publisher: PublisherIdentity,
     fire_at_epoch_ms: u64,
     firing: bool,
 }
@@ -376,6 +398,7 @@ impl Broker {
                 store,
                 api_keys,
                 bans,
+                flapping_detector: FlappingDetector::default(),
                 dashboard_users,
                 shutting_down: AtomicBool::new(false),
                 will_execution: Mutex::new(()),
@@ -424,6 +447,11 @@ impl Broker {
     #[must_use]
     pub fn bans(&self) -> BanCatalog {
         self.inner.bans.clone()
+    }
+
+    #[must_use]
+    pub fn flapping_detector(&self) -> FlappingDetector {
+        self.inner.flapping_detector.clone()
     }
 
     #[must_use]
@@ -514,6 +542,7 @@ impl Broker {
                         generation: active.generation,
                         will: active.will,
                         principal,
+                        publisher: active.publisher,
                         fire_at_epoch_ms: Self::now_epoch_ms(),
                         firing: false,
                     };
@@ -540,6 +569,8 @@ impl Broker {
                     revision: self.next_revision(),
                     generation: pending.generation,
                     principal: pending.principal.clone(),
+                    publisher_username: pending.publisher.username.clone(),
+                    publisher_peerhost: pending.publisher.peerhost.to_string(),
                     will: Self::persistent_will(&pending.will),
                     fire_at_epoch_ms: pending.fire_at_epoch_ms,
                     firing: false,
@@ -566,6 +597,8 @@ impl Broker {
                 .map(|active| PersistentActiveWill {
                     generation: active.generation,
                     owner: active.owner,
+                    publisher_username: active.publisher.username.clone(),
+                    publisher_peerhost: active.publisher.peerhost.to_string(),
                     will: Self::persistent_will(&active.will),
                 }),
             receive_maximum: session.receive_maximum,
@@ -753,6 +786,13 @@ impl Broker {
             let mut operations = Vec::new();
             if let Some(active) = record.active_will.take() {
                 maximum_generation = maximum_generation.max(active.generation);
+                let publisher = PublisherIdentity {
+                    username: active.publisher_username,
+                    peerhost: active
+                        .publisher_peerhost
+                        .parse()
+                        .expect("validated active Will publisher peerhost"),
+                };
                 let will = Self::restore_will(active.will)?;
                 let mut fire_at_epoch_ms =
                     Self::epoch_add_seconds(record.last_alive_epoch_ms, will.delay_interval)?;
@@ -763,6 +803,7 @@ impl Broker {
                     generation: active.generation,
                     will: will.clone(),
                     principal: record.principal.clone(),
+                    publisher: publisher.clone(),
                     fire_at_epoch_ms,
                     firing: false,
                 };
@@ -778,6 +819,8 @@ impl Broker {
                         revision: self.next_revision(),
                         generation: active.generation,
                         principal: record.principal.clone(),
+                        publisher_username: publisher.username,
+                        publisher_peerhost: publisher.peerhost.to_string(),
                         will: Self::persistent_will(&will),
                         fire_at_epoch_ms,
                         firing: false,
@@ -911,10 +954,18 @@ impl Broker {
         }
         for (client_id, record) in wills {
             maximum_generation = maximum_generation.max(record.generation);
+            let publisher = PublisherIdentity {
+                username: record.publisher_username,
+                peerhost: record
+                    .publisher_peerhost
+                    .parse()
+                    .expect("validated pending Will publisher peerhost"),
+            };
             let pending = PendingWill {
                 generation: record.generation,
                 will: Self::restore_will(record.will)?,
                 principal: record.principal,
+                publisher,
                 fire_at_epoch_ms: record.fire_at_epoch_ms,
                 firing: record.firing,
             };
@@ -1034,13 +1085,15 @@ impl Broker {
                     revision,
                     generation,
                     principal: pending.principal.clone(),
+                    publisher_username: pending.publisher.username.clone(),
+                    publisher_peerhost: pending.publisher.peerhost.to_string(),
                     will: Self::persistent_will(&pending.will),
                     fire_at_epoch_ms: pending.fire_at_epoch_ms,
                     firing: true,
                 },
             }]);
         }
-        self.publish_will(client_id, pending.will);
+        self.publish_will(client_id, &pending.publisher, pending.will);
         let revision = {
             let mut wills = self
                 .inner
@@ -1086,6 +1139,8 @@ impl Broker {
                 expiry_interval,
                 receive_maximum: u16::MAX,
                 will: None,
+                publisher_username: None,
+                publisher_peerhost: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             },
             sender,
             disconnect,
@@ -1136,7 +1191,13 @@ impl Broker {
             expiry_interval,
             receive_maximum,
             will,
+            publisher_username,
+            publisher_peerhost,
         } = options;
+        let publisher = PublisherIdentity {
+            username: publisher_username,
+            peerhost: publisher_peerhost,
+        };
         let principal = principal.map(str::to_owned);
         self.remove_if_expired_locked(client_id);
         let owner_changed = self
@@ -1162,7 +1223,7 @@ impl Broker {
                 .get(client_id)
                 .and_then(|session| session.active_will.clone());
             if let Some(active) = active.filter(|active| active.will.delay_interval == 0) {
-                self.publish_will(client_id, active.will);
+                self.publish_will(client_id, &active.publisher, active.will);
             }
         }
         let session_present = !clean_start && self.inner.sessions.contains_key(client_id);
@@ -1179,6 +1240,7 @@ impl Broker {
         let active_will = will.clone().map(|will| ActiveWill {
             generation: self.next_will_generation(),
             owner: token,
+            publisher,
             will,
         });
         self.inner
@@ -1368,6 +1430,7 @@ impl Broker {
                     generation: active.generation,
                     will: active.will.clone(),
                     principal: session_principal.clone(),
+                    publisher: active.publisher,
                     fire_at_epoch_ms,
                     firing: false,
                 };
@@ -1383,6 +1446,8 @@ impl Broker {
                         revision: self.next_revision(),
                         generation: pending.generation,
                         principal: pending.principal.clone(),
+                        publisher_username: pending.publisher.username.clone(),
+                        publisher_peerhost: pending.publisher.peerhost.to_string(),
                         will: Self::persistent_will(&pending.will),
                         fire_at_epoch_ms,
                         firing: false,
@@ -1532,10 +1597,12 @@ impl Broker {
         will: Will,
         fire_at_epoch_ms: u64,
     ) {
+        let publisher = PublisherIdentity::fallback(principal.clone());
         let pending = PendingWill {
             generation,
             will: will.clone(),
             principal: principal.clone(),
+            publisher: publisher.clone(),
             fire_at_epoch_ms,
             firing: false,
         };
@@ -1551,6 +1618,8 @@ impl Broker {
                 revision: self.next_revision(),
                 generation,
                 principal,
+                publisher_username: publisher.username,
+                publisher_peerhost: publisher.peerhost.to_string(),
                 will: Self::persistent_will(&will),
                 fire_at_epoch_ms,
                 firing: false,
@@ -1581,7 +1650,23 @@ impl Broker {
         pending
     }
 
-    fn publish_will(&self, client_id: &str, will: Will) {
+    fn publish_will(&self, client_id: &str, publisher: &PublisherIdentity, will: Will) {
+        if self.inner.bans.is_banned(
+            client_id,
+            publisher.username.as_deref(),
+            publisher.peerhost,
+            Self::now_epoch_ms() / 1000,
+        ) {
+            self.inner.metrics.dropped.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                %client_id,
+                username = publisher.username.as_deref().unwrap_or(""),
+                peerhost = %publisher.peerhost,
+                topic = %will.topic,
+                "suppressed Will publish from banned client"
+            );
+            return;
+        }
         let expires_at = will
             .message_expiry_interval
             .map(|seconds| Instant::now() + Duration::from_secs(u64::from(seconds)));

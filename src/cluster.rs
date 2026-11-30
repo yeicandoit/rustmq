@@ -5,6 +5,25 @@ use std::{
 
 use anyhow::{bail, Result};
 
+pub mod memory;
+pub mod metadata;
+pub mod rocks;
+pub mod types;
+
+pub use metadata::{
+    ClusterMember, DisconnectedNetworkFactory, MetadataGroup, MetadataGroupStatus,
+    MetadataStateReader, RaftLogStatus, RaftMembershipStatus, RaftRole, RaftVoteStatus,
+};
+pub use rocks::{
+    all_column_families, open_rocks_storage, RocksLogStore, RocksRaftStore, RocksStateMachine,
+    CF_MEMBERSHIP, CF_RAFT_COMMITTED, CF_RAFT_LOG, CF_RAFT_VOTE, CF_SNAPSHOT, CF_STATE_MACHINE,
+    REQUIRED_COLUMN_FAMILIES,
+};
+pub use types::{
+    MetadataCommand, MetadataCommandV1, MetadataNode, MetadataRaftConfig, MetadataRequest,
+    MetadataResponse, MetadataResult, MetadataValue, NodeId,
+};
+
 pub trait Cluster: Send + Sync {
     fn owner(&self, key: &str) -> Result<String>;
     fn is_local(&self, node: &str) -> bool;

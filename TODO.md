@@ -13,14 +13,63 @@
 - MQTT QUIC 0-RTT 与连接迁移（TLS 会话恢复、握手前控制/数据流、握手后同流续传、客户端 UDP 地址切换后会话/流连续；mTLS 强制等待完整握手）
 - MQTT 5 Enhanced Authentication（可插拔认证 Provider/跨轮 Cache/Principal 边界、内置 SASL `PLAIN`、初始多轮认证、在线重认证、15 秒绝对认证超时、TCP/TLS/WebSocket/QUIC 共享状态机与 QUIC 数据流认证门控）
 - 静态 ACL/授权（启动时编译的有序 first-match 规则、Principal/ClientId、主题过滤器/精确主题/安全模板、QoS/retain 约束、连接级有界缓存、no-match 与 ignore/disconnect 策略、TCP/TLS/WebSocket/QUIC 控制及数据流统一执行、Will 与 Session 主体隔离）
-- 单节点进程重启持久化（可选 redb schema v5、v2/v3/v4 原位迁移、Session/Control Subscription、retained、出站 QoS 1/2 inflight phase、离线队列、active/pending Will、动态管理 API Key、MQTT bans、Dashboard 用户、绝对过期时间、Principal 隔离、优雅关闭刷盘与 SIGKILL 恢复；QUIC 数据流及入站 QoS 2 状态保持临时态）
+- 单节点进程重启持久化（可选 redb schema v7、v2/v3/v4/v5/v6 原位迁移、Session/Control Subscription、retained、出站 QoS 1/2 inflight phase、离线队列、active/pending Will 及发布者身份、动态/Bootstrap 管理 API Key 与角色、MQTT bans、Dashboard 用户、绝对过期时间、Principal 隔离、优雅关闭刷盘与 SIGKILL 恢复；QUIC 数据流及入站 QoS 2 状态保持临时态）
 - EMQX 风格核心 `/api/v5` 管理 API（独立 Basic API Key、public status、clients 查询/行政踢出、在线订阅管理、publish/bulk、retained 管理、nodes/stats/metrics、稳定分页/资源上限、持久 mutation 与 MQTT 5 `0x98` 行政断开）
 - EMQX 风格管理 Bearer 会话（持久化多 Dashboard 用户、配置默认管理员 bootstrap、CSPRNG 256-bit token、Basic/Bearer 并行认证、60 分钟可配置滑动过期、容量上限、owner 校验注销、auth_epoch 密码变更/删用户立即撤销；token 单节点进程内、重启失效）
 - EMQX 风格管理 API Key CRUD（Bearer-only 自管理、名称/100 条容量约束、一次性 CSPRNG secret、salted SHA-256 常量时间校验、enable/RFC3339/infinity 过期、动态 Basic 鉴权、本地 DashMap 热路径、redb schema v3 与 Immediate 安全提交、v2 原位迁移；未启用持久化时进程内）
 - EMQX 风格 ban 管理与连接执行（clientid/username/peerhost 精确规则、clientid_re/username_re/peerhost_net 编译规则、稳定分页/过滤/过期、DashMap + ArcSwap 无锁规则快照、TCP/TLS/WebSocket/QUIC 认证前及注册前统一拦截、MQTT 5 `0x8A`/MQTT 3 code 5、精确 clientid 在线 `0x98` 踢出、redb schema v4 Immediate 持久化与 v2/v3 原位迁移）
-- EMQX CE Dashboard 用户与管理权限（用户 list/create/update/delete/change_pwd、默认管理员和自删除保护、8~64 ASCII 混合密码、固定参数 Argon2id、DashMap 鉴权热路径、administrator 角色边界、Basic 对 users/API Key/logout 禁止但可 change_pwd、auth_epoch O(1) token 撤销、redb schema v5 Immediate 持久化与 v2/v3/v4 原位迁移）
+- EMQX CE Dashboard 用户与管理权限（用户 list/create/update/delete/change_pwd、默认管理员和自删除保护、8~64 ASCII 混合密码、固定参数 Argon2id、DashMap 鉴权热路径、administrator 角色边界、Basic 对 users/API Key/logout 禁止但可 change_pwd、auth_epoch O(1) token 撤销、redb schema v7 Immediate 持久化与 v2/v3/v4/v5/v6 原位迁移）
+- EMQX 风格 API Key bootstrap file/role（`API_KEY:SECRET[:ROLE]` 全文件预校验、重复 key 后项覆盖、缺失/非法文件启动失败、administrator/viewer/publisher 路由权限、动态 API Key role CRUD、Basic 禁止管理用户/API Key/logout、salted SHA-256 常量时间鉴权、redb schema v7 Immediate 持久化与 v5 role/provenance 原位迁移）
+- 自动 flapping ban（成功 CONNECT 按 ClientId 的有界 DashMap 窗口计数、过期窗口机会式清理、TCP/TLS/WebSocket/QUIC 控制流共享检测、阈值触发精确 clientid 临时 ban、触发连接保持在线、后续 MQTT 5 `0x8A`/MQTT 3 code 5 拒绝、现有 ban API 可见/可删、redb Immediate 持久化并跨重启生效；检测中的计数保持进程临时态）
+- ban 发布者消息过滤（在线 PUBLISH 在 Topic Alias 解析后、retained/QoS 2 暂存/路由前统一复查 clientid/username/peerhost 及 regex/CIDR ban，PUBREL 再次 fencing，QoS 0 丢弃与 QoS 1/2 协议完成、TCP/TLS/WebSocket/QUIC 控制及数据流共享执行；Will 在实际触发时复查并覆盖延迟/重启恢复/行政踢出，redb schema v7 持久化原始 CONNECT username/peerhost 并由 v6 原位迁移）
 
 仍未实现的主要功能：
-- 真实 OpenRaft/RocksDB 多节点集群
+- 真实 OpenRaft/RocksDB 多节点集群（按以下阶段实施；在业务状态复制完成前不得标记为完整多节点能力）
+  - [x] 阶段 1：OpenRaft 元数据组
+    - [x] 定义 NodeId、Node 元数据、Raft TypeConfig、请求/响应与版本化状态机命令
+    - [x] 实现 bootstrap、leader election、leader 查询、成员列表和线性一致读写
+    - [x] 实现 learner 加入、voter 变更、安全移除和重复操作幂等
+    - [x] 暴露节点本地集群状态，明确 leader、term、vote、membership、last-applied 和 snapshot 指标
+  - [x] 阶段 1：RocksDB Raft 存储
+    - [x] 分离 Raft log、vote、committed、state machine、membership 和 snapshot column families
+    - [x] 实现原子 write batch、日志追加/截断、last-purged、状态机 apply 和启动恢复
+    - [x] 实现版本化 snapshot 构建、传输、安装、校验、压缩和旧日志清理
+    - [x] 定义 fsync/WAL 策略、损坏检测、单进程目录锁和存储错误 fail-closed 语义
+  - [ ] 阶段 1：静态组网与节点间 RPC
+    - [ ] 增加 cluster 配置：node_id、advertise/listen 地址、初始成员、超时、心跳和 snapshot 阈值
+    - [ ] 实现 AppendEntries、Vote、InstallSnapshot 及管理 proposal 的认证节点间传输
+    - [ ] 支持静态节点发现、首次建群、已有集群加入、重启重新加入和地址变更拒绝/迁移规则
+    - [ ] 实现连接复用、请求超时、退避重试、并发上限和协议版本协商
+  - [ ] 阶段 2：分区所有权与 fencing
+    - [ ] 用 Raft 提交 partition assignment、owner、replica set 和单调递增 ownership epoch
+    - [ ] 使用 rendezvous hashing 生成候选分配，但仅以已提交的 Raft membership/assignment 为准
+    - [ ] 所有跨节点写入携带 partition epoch，旧 owner、旧 epoch 和未提交成员必须拒绝
+    - [ ] 定义迁移状态机：prepare、catch-up、cutover、cleanup，并保证失败可恢复
+  - [ ] 阶段 2：跨节点 MQTT 转发
+    - [ ] 实现基于 Quinn 的多路复用节点间 PUBLISH/ACK 转发，控制 RPC 与数据 RPC 分离
+    - [ ] 转发消息携带 message identity、publisher、QoS、retain、expiry、partition 和 ownership epoch
+    - [ ] 实现重试去重、超时、背压、每节点/分区有界队列和 stale-epoch 快速失败
+    - [ ] 保证 QoS 0 不进入全局 Raft 热路径，QoS 1/2 只提交需要持久化的状态转换
+  - [ ] 阶段 3：业务状态复制
+    - [ ] 复制 durable Session、Control Subscription、retained、pending/active Will 和离线队列
+    - [ ] 复制出站 QoS 1/2 inflight phase、packet id、重试状态和 reconnect replay 边界
+    - [ ] 定义入站 QoS 2、QUIC 数据流状态和临时在线路由的明确一致性/非持久化边界
+    - [ ] 实现 owner 故障后的 session takeover、Will 单次语义边界和 retained/offline queue failover
+    - [ ] 元数据配置版本、API Key、Dashboard 用户和 ban 通过元数据 proposal 复制，Bearer token 保持节点本地
+  - [ ] 阶段 3：管理面多节点语义
+    - [ ] `/api/v5/nodes`、clients、subscriptions、stats、metrics 和 kickout 支持集群聚合/定向 RPC
+    - [ ] 管理 mutation 路由到 leader 或资源 owner，并返回明确的 redirect、quorum-loss 和 partial-failure 错误
+    - [ ] 节点下线、drain、rebalance 和维护模式与 ownership epoch 联动
+  - [ ] 可靠性与故障测试
+    - [ ] 静态 3 节点集成测试：建群、选主、成员变更、snapshot、全量重启和滚动重启
+    - [ ] leader crash、follower crash、网络分区、少数派隔离、quorum 丢失和恢复测试
+    - [ ] 验证 quorum 丢失时 durable partition 拒绝写入，绝不接受 split-brain 状态
+    - [ ] 验证跨节点 QoS 1/2 重试去重、旧 epoch 拒绝、session failover 和 Will 不静默丢失
+    - [ ] 增加故障注入、属性测试、长时间 soak 和 RocksDB/snapshot 损坏启动失败测试
+  - [ ] redb schema v7 到集群存储的迁移
+    - [ ] 定义可重复执行的离线导出、校验、导入和回滚流程，原数据库保持只读备份
+    - [ ] 迁移 Session、retained、Will、inflight、offline queue、API Key、ban 和 Dashboard 用户
+    - [ ] 校验 revision/generation/packet-id/expiry/principal/publisher identity 不变量和记录总数/hash
+    - [ ] 集群模式启用前完成 dry-run 报告；迁移失败时不得绑定 MQTT 或管理 listener
 - 规则引擎、连接器和 Dashboard
-- 完整 EMQX `/api/v5` 高级兼容（企业版 viewer/publisher/自定义 RBAC 与 SSO、API Key bootstrap file/role、自动/flapping ban、ban 发布者消息过滤、多节点 RPC、OpenAPI/config API、完整 client/metrics 字段和高级 queue/cache 管理）,还需要实现此功能啊？
+- 完整 EMQX `/api/v5` 高级兼容（自定义 Dashboard/API RBAC 与 SSO、多节点 RPC、OpenAPI/config API、完整 client/metrics 字段和高级 queue/cache 管理）,还需要实现此功能啊？

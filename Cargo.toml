@@ -15,8 +15,12 @@ base64 = "=0.22.1"
 bytes = "=1.10.1"
 dashmap = "=6.1.0"
 ipnet = "=2.12.2"
+lz4_flex = "=0.11.6"
+openraft = { version = "=0.9.21", features = ["serde", "storage-v2"] }
 quinn = { version = "=0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 redb = "=2.6.3"
+rocksdb = { version = "=0.22.0", default-features = false, features = ["lz4", "multi-threaded-cf"] }
+rmp-serde = "=1.3.0"
 regex = "=1.13.1"
 ring = "=0.17.14"
 rustls-pemfile = "=2.2.0"
