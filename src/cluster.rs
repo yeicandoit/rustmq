@@ -5,23 +5,36 @@ use std::{
 
 use anyhow::{bail, Result};
 
+mod data_transport;
+pub mod forward;
 pub mod memory;
 pub mod metadata;
+pub mod network;
+pub mod partition;
 pub mod rocks;
+pub mod runtime;
 pub mod types;
 
 pub use metadata::{
     ClusterMember, DisconnectedNetworkFactory, MetadataGroup, MetadataGroupStatus,
     MetadataStateReader, RaftLogStatus, RaftMembershipStatus, RaftRole, RaftVoteStatus,
 };
+pub use network::{
+    spawn_cluster_rpc_server, ClusterNetwork, ClusterNetworkFactory, ClusterRpcServer,
+    CLUSTER_RPC_PROTOCOL_MAX, CLUSTER_RPC_PROTOCOL_MIN,
+};
+pub use partition::{rendezvous_partition_candidate, PartitionCandidate};
 pub use rocks::{
     all_column_families, open_rocks_storage, RocksLogStore, RocksRaftStore, RocksStateMachine,
     CF_MEMBERSHIP, CF_RAFT_COMMITTED, CF_RAFT_LOG, CF_RAFT_VOTE, CF_SNAPSHOT, CF_STATE_MACHINE,
     REQUIRED_COLUMN_FAMILIES,
 };
+pub use runtime::ClusterRuntime;
 pub use types::{
-    MetadataCommand, MetadataCommandV1, MetadataNode, MetadataRaftConfig, MetadataRequest,
-    MetadataResponse, MetadataResult, MetadataValue, NodeId,
+    MetadataCommand, MetadataCommandV1, MetadataCommandV2, MetadataNode, MetadataRaft,
+    MetadataRaftConfig, MetadataRequest, MetadataResponse, MetadataResult, MetadataValue,
+    MigrationPhase, NodeId, PartitionAssignment, PartitionFenceError, PartitionMigration,
+    PartitionWriteFence,
 };
 
 pub trait Cluster: Send + Sync {

@@ -1,7 +1,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
-use rustmq::{broker::Broker, config::Config, server::spawn};
+use rustmq::{broker::Broker, cluster::ClusterRuntime, config::Config, server::spawn};
 use tokio::sync::Notify;
 use tracing_subscriber::EnvFilter;
 
@@ -14,7 +14,25 @@ async fn main() -> Result<()> {
     let config_path = config_path();
     let config = Config::load(&config_path)
         .with_context(|| format!("load configuration {}", config_path.display()))?;
+    let mut cluster = ClusterRuntime::start(&config.cluster)
+        .await
+        .context("start cluster runtime")?;
     let broker = Broker::open(&config).context("open and recover broker state")?;
+    if let Some(cluster) = cluster.as_mut() {
+        cluster
+            .bind_forwarding(broker.clone(), config.mqtt.max_packet_size)
+            .await
+            .context("start cluster data listener")?;
+        let status = cluster.group().local_status();
+        tracing::info!(
+            node_id = %status.node_id,
+            leader = ?status.leader,
+            term = status.term,
+            rpc = %cluster.rpc_addr(),
+            data_udp = ?cluster.data_addr(),
+            "RustMQ metadata and forwarding endpoints ready"
+        );
+    }
     let running = spawn(config, broker).await?;
     tracing::info!(
         mqtt = %running.mqtt_addr,
@@ -27,9 +45,14 @@ async fn main() -> Result<()> {
 
     let signal_result = wait_for_shutdown().await;
     tracing::info!("RustMQ shutting down");
+    let cluster_shutdown_result = match cluster {
+        Some(cluster) => cluster.shutdown().await,
+        None => Ok(()),
+    };
     let shutdown_result = running.shutdown().await;
     signal_result?;
-    shutdown_result
+    shutdown_result?;
+    cluster_shutdown_result
 }
 
 fn config_path() -> PathBuf {

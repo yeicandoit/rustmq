@@ -14,6 +14,9 @@ use dashmap::{mapref::entry::Entry, DashMap};
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
+#[cfg(test)]
+mod qos_persistence_tests;
+
 const CLIENT_LOCK_SHARDS: usize = 64;
 const ADMIN_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -490,18 +493,36 @@ impl Broker {
         }
     }
 
-    fn persist_current_session(&self, client_id: &str) {
-        let now = Self::now_epoch_ms();
-        let operation = self.inner.sessions.get_mut(client_id).map(|mut session| {
+    fn session_put(&self, client_id: &str, session: &mut Session) -> StoreOperation {
+        if session.online {
+            session.last_alive_epoch_ms = Self::now_epoch_ms();
+        }
+        StoreOperation::PutSession {
+            client_id: client_id.to_owned(),
+            record: Self::persistent_session(client_id, session, self.next_revision()),
+        }
+    }
+
+    // Keep the session guard through the configured store barrier. A concurrent retry,
+    // replay or duplicate PUBREC must not send an inflight phase that is still being saved.
+    fn persist_outbound_transition(&self, client_id: &str, session: &mut Session) {
+        // Recovery discards zero-expiry inflight/queue state. CONNECT still stores
+        // its active Will independently of this optimization, and RETAIN is separate.
+        if session.expiry_interval == 0 || !self.persistence_enabled() {
             if session.online {
-                session.last_alive_epoch_ms = now;
+                session.last_alive_epoch_ms = Self::now_epoch_ms();
             }
-            let revision = self.next_revision();
-            StoreOperation::PutSession {
-                client_id: client_id.to_owned(),
-                record: Self::persistent_session(client_id, &session, revision),
-            }
-        });
+            return;
+        }
+        self.apply_store(vec![self.session_put(client_id, session)]);
+    }
+
+    fn persist_current_session(&self, client_id: &str) {
+        let operation = self
+            .inner
+            .sessions
+            .get_mut(client_id)
+            .map(|mut session| self.session_put(client_id, &mut session));
         if let Some(operation) = operation {
             self.apply_store(vec![operation]);
         }
@@ -1887,10 +1908,30 @@ impl Broker {
 
     pub fn publish_from(&self, publisher: Option<&str>, publish: Publish) -> PublishOutcome {
         self.remove_expired_sessions();
+        let expired = publish.is_expired();
+        self.route_publish(publisher, publish, expired)
+    }
+
+    /// Expiry in transit is a dropped forward, never a request to clear retained data.
+    pub(crate) fn accept_forward(
+        &self,
+        publisher: &str,
+        publish: Publish,
+    ) -> Option<PublishOutcome> {
+        self.remove_expired_sessions();
+        (!publish.is_expired()).then(|| self.route_publish(Some(publisher), publish, false))
+    }
+
+    fn route_publish(
+        &self,
+        publisher: Option<&str>,
+        publish: Publish,
+        expired_at_admission: bool,
+    ) -> PublishOutcome {
         self.inner.metrics.published.fetch_add(1, Ordering::Relaxed);
         let mut retained = false;
         if publish.retain {
-            if publish.payload.is_empty() || publish.is_expired() {
+            if publish.payload.is_empty() || expired_at_admission {
                 let revision = match self.inner.retained.entry(publish.topic.clone()) {
                     Entry::Occupied(entry) => {
                         let revision = self.next_revision();
@@ -2101,6 +2142,7 @@ impl Broker {
         let mut queued = false;
         let mut dropped = false;
         if let Some(mut session) = self.inner.sessions.get_mut(client_id) {
+            let mut control_evicted = false;
             let active_publishes = Self::active_publish_count(&session);
             if online
                 && session.inflight.len() < self.inner.inflight_limit
@@ -2127,7 +2169,11 @@ impl Broker {
             {
                 publish.packet_id = None;
                 if session.offline_queue.len() == self.inner.offline_queue_limit {
-                    session.offline_queue.pop_front();
+                    // Data streams share this FIFO, but only control entries survive restart.
+                    control_evicted = session
+                        .offline_queue
+                        .pop_front()
+                        .is_some_and(|entry| entry.target == DeliveryTarget::Control);
                     dropped = true;
                 }
                 session
@@ -2137,11 +2183,13 @@ impl Broker {
             } else {
                 dropped = true;
             }
+            if control_evicted
+                || (target == DeliveryTarget::Control && (queued || packet_to_send.is_some()))
+            {
+                self.persist_outbound_transition(client_id, &mut session);
+            }
         } else {
             dropped = true;
-        }
-        if target == DeliveryTarget::Control && self.inner.sessions.contains_key(client_id) {
-            self.persist_current_session(client_id);
         }
         if dropped {
             self.inner.metrics.dropped.fetch_add(1, Ordering::Relaxed);
@@ -2216,11 +2264,11 @@ impl Broker {
                     && entry.phase == InflightPhase::Ack
             }) {
                 session.inflight.remove(index);
+                if target == DeliveryTarget::Control {
+                    self.persist_outbound_transition(client_id, &mut session);
+                }
                 removed = true;
             }
-        }
-        if removed && target == DeliveryTarget::Control {
-            self.persist_current_session(client_id);
         }
         if removed {
             self.activate_replayable(client_id);
@@ -2255,9 +2303,9 @@ impl Broker {
                     InflightPhase::Ack => {}
                 }
             }
-        }
-        if found && target == DeliveryTarget::Control {
-            self.persist_current_session(client_id);
+            if released_publish_slot && target == DeliveryTarget::Control {
+                self.persist_outbound_transition(client_id, &mut session);
+            }
         }
         if found {
             self.try_send_packet_target(client_id, target, Packet::PubRel(packet_id));
@@ -2282,11 +2330,11 @@ impl Broker {
                     && entry.phase == InflightPhase::Comp
             }) {
                 session.inflight.remove(index);
+                if target == DeliveryTarget::Control {
+                    self.persist_outbound_transition(client_id, &mut session);
+                }
                 removed = true;
             }
-        }
-        if removed && target == DeliveryTarget::Control {
-            self.persist_current_session(client_id);
         }
         if removed {
             self.activate_replayable(client_id);
@@ -2406,6 +2454,7 @@ impl Broker {
         let mut packets: Vec<(DeliveryTarget, Packet)> = Vec::new();
         let mut expired = 0_u64;
         if let Some(mut session) = self.inner.sessions.get_mut(client_id) {
+            let mut control_changed = false;
             let mut active_publishes = Self::active_publish_count(&session);
             while session.inflight.len() < self.inner.inflight_limit
                 && active_publishes < session.receive_maximum
@@ -2414,6 +2463,7 @@ impl Broker {
                     let Some(candidate) = session.offline_queue.pop_front() else {
                         break None;
                     };
+                    control_changed |= candidate.target == DeliveryTarget::Control;
                     if candidate.publish.is_expired() {
                         expired = expired.saturating_add(1);
                     } else {
@@ -2442,9 +2492,9 @@ impl Broker {
                 active_publishes += 1;
                 packets.push((target, Packet::Publish(publish.clone())));
             }
-        }
-        if !packets.is_empty() || expired > 0 {
-            self.persist_current_session(client_id);
+            if control_changed {
+                self.persist_outbound_transition(client_id, &mut session);
+            }
         }
         if expired > 0 {
             self.inner
@@ -2483,20 +2533,23 @@ impl Broker {
 
     fn remove_expired_deliveries(&self, client_id: &str) -> usize {
         let mut removed = 0;
+        let mut control_changed = false;
         if let Some(mut session) = self.inner.sessions.get_mut(client_id) {
             session.inflight.retain(|entry| {
                 let keep = entry.phase == InflightPhase::Comp || !entry.publish.is_expired();
+                control_changed |= !keep && entry.target == DeliveryTarget::Control;
                 removed += usize::from(!keep);
                 keep
             });
             session.offline_queue.retain(|delivery| {
                 let keep = !delivery.publish.is_expired();
+                control_changed |= !keep && delivery.target == DeliveryTarget::Control;
                 removed += usize::from(!keep);
                 keep
             });
-        }
-        if removed > 0 {
-            self.persist_current_session(client_id);
+            if control_changed {
+                self.persist_outbound_transition(client_id, &mut session);
+            }
         }
         removed
     }

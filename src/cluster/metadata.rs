@@ -21,16 +21,35 @@ use openraft::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::types::{
-    MetadataNode, MetadataRaft, MetadataRaftConfig, MetadataRequest, MetadataResponse,
-    MetadataValue, NodeId,
+use super::{
+    partition::rendezvous_partition_candidate,
+    types::{
+        MetadataCommand, MetadataCommandV2, MetadataNode, MetadataRaft, MetadataRaftConfig,
+        MetadataRequest, MetadataResponse, MetadataValue, NodeId,
+    },
 };
 
+pub type MetadataStateFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+pub type PartitionFenceValidation =
+    std::result::Result<super::PartitionAssignment, super::PartitionFenceError>;
+
 pub trait MetadataStateReader: Send + Sync + 'static {
-    fn get<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<MetadataValue>>> + Send + 'a>>;
+    fn get<'a>(&'a self, key: &'a str) -> MetadataStateFuture<'a, Option<MetadataValue>>;
+
+    fn partition_assignment(
+        &self,
+        partition_id: u32,
+    ) -> MetadataStateFuture<'_, Option<super::PartitionAssignment>>;
+
+    fn partition_migration(
+        &self,
+        partition_id: u32,
+    ) -> MetadataStateFuture<'_, Option<super::PartitionMigration>>;
+
+    fn validate_partition_write(
+        &self,
+        fence: super::PartitionWriteFence,
+    ) -> MetadataStateFuture<'_, PartitionFenceValidation>;
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -397,7 +416,7 @@ where
     pub async fn write(&self, request: MetadataRequest) -> Result<MetadataResponse> {
         Ok(self
             .raft
-            .client_write(request)
+            .client_write(request.into_proposal())
             .await
             .context("write metadata through Raft leader")?
             .data)
@@ -411,6 +430,72 @@ where
         self.state_machine.get(key).await
     }
 
+    pub async fn partition_assignment_linearizable(
+        &self,
+        partition_id: u32,
+    ) -> Result<Option<super::PartitionAssignment>> {
+        self.raft
+            .ensure_linearizable()
+            .await
+            .context("confirm metadata Raft leadership for partition read")?;
+        self.state_machine.partition_assignment(partition_id).await
+    }
+
+    /// Recover the latest handoff for this partition, including terminal cleanup/abort.
+    pub async fn partition_migration_linearizable(
+        &self,
+        partition_id: u32,
+    ) -> Result<Option<super::PartitionMigration>> {
+        self.raft
+            .ensure_linearizable()
+            .await
+            .context("confirm metadata Raft leadership for migration read")?;
+        self.state_machine.partition_migration(partition_id).await
+    }
+
+    pub async fn validate_partition_write_linearizable(
+        &self,
+        fence: super::PartitionWriteFence,
+    ) -> Result<std::result::Result<super::PartitionAssignment, super::PartitionFenceError>> {
+        self.raft
+            .ensure_linearizable()
+            .await
+            .context("confirm metadata Raft leadership for partition fencing")?;
+        self.state_machine.validate_partition_write(fence).await
+    }
+
+    /// Plan against committed voters. A new partition is assigned immediately;
+    /// a changed placement only prepares migration and has no authority until cutover.
+    pub async fn assign_partition_rendezvous(
+        &self,
+        request_id: impl Into<String>,
+        partition_id: u32,
+        replication_factor: usize,
+    ) -> Result<MetadataResponse> {
+        let voters = self
+            .members_linearizable()
+            .await?
+            .into_iter()
+            .filter(|member| member.voter)
+            .map(|member| member.id)
+            .collect::<BTreeSet<_>>();
+        let candidate = rendezvous_partition_candidate(partition_id, &voters, replication_factor)?;
+        let expected_epoch = self
+            .partition_assignment_linearizable(partition_id)
+            .await?
+            .map_or(0, |assignment| assignment.ownership_epoch);
+        self.write(MetadataRequest {
+            request_id: request_id.into(),
+            command: MetadataCommand::V2(MetadataCommandV2::PlanPartition {
+                partition_id,
+                owner: candidate.owner,
+                replicas: candidate.replicas,
+                expected_epoch: Some(expected_epoch),
+            }),
+        })
+        .await
+    }
+
     pub async fn shutdown(&self) -> Result<()> {
         self.raft
             .shutdown()
@@ -418,8 +503,38 @@ where
             .map_err(|error| anyhow::anyhow!("shut down metadata Raft node: {error}"))
     }
 
+    /// Start the authenticated transport without giving callers a raw write handle.
+    ///
+    /// ```compile_fail,E0624
+    /// use rustmq::cluster::{ClusterRuntime, MetadataRequest};
+    /// async fn bypass(runtime: &ClusterRuntime, request: MetadataRequest) {
+    ///     runtime.group().raft().client_write(request).await.unwrap();
+    /// }
+    /// ```
+    pub async fn spawn_rpc_server(
+        &self,
+        config: &crate::config::ClusterConfig,
+    ) -> Result<super::ClusterRpcServer> {
+        super::spawn_cluster_rpc_server(config, self.raft.clone()).await
+    }
+
+    pub fn wait(
+        &self,
+        timeout: Option<Duration>,
+    ) -> openraft::metrics::Wait<NodeId, MetadataNode, openraft::TokioRuntime> {
+        self.raft.wait(timeout)
+    }
+
+    pub async fn trigger_snapshot(&self) -> Result<()> {
+        self.raft
+            .trigger()
+            .snapshot()
+            .await
+            .context("trigger metadata snapshot")
+    }
+
     #[must_use]
-    pub fn raft(&self) -> &MetadataRaft {
+    pub(crate) fn raft(&self) -> &MetadataRaft {
         &self.raft
     }
 }
@@ -500,7 +615,8 @@ mod tests {
     use super::*;
     use crate::cluster::{
         memory::{MemoryLogStore, MemoryStateMachine},
-        MetadataCommand, MetadataCommandV1, MetadataResult,
+        MetadataCommand, MetadataCommandV1, MetadataResult, PartitionFenceError,
+        PartitionWriteFence,
     };
 
     #[derive(Clone, Default)]
@@ -745,6 +861,97 @@ mod tests {
         group.shutdown().await.expect("shutdown metadata group");
     }
 
+    #[tokio::test]
+    async fn rendezvous_plans_from_committed_voters_and_commits_assignment() {
+        let group = single_node_group().await;
+        group
+            .bootstrap(BTreeMap::from([(NodeId::new(1), node("node-1", 19_001))]))
+            .await
+            .expect("bootstrap metadata group");
+        group
+            .wait_for_leader(Duration::from_secs(3))
+            .await
+            .expect("elect leader");
+        group
+            .members_linearizable()
+            .await
+            .expect("confirm linearizable membership");
+
+        let first = group
+            .assign_partition_rendezvous("partition:11:1", 11, 1)
+            .await
+            .expect("commit rendezvous assignment");
+        let MetadataResult::PartitionAssigned { assignment, .. } = first.result else {
+            panic!("expected applied partition assignment: {first:?}");
+        };
+        assert_eq!(assignment.partition_id, 11);
+        assert_eq!(assignment.owner, NodeId::new(1));
+        assert_eq!(assignment.replicas, BTreeSet::from([NodeId::new(1)]));
+        assert_eq!(assignment.ownership_epoch, 1);
+
+        let unchanged = group
+            .assign_partition_rendezvous("partition:11:2", 11, 1)
+            .await
+            .expect("repeat rendezvous assignment");
+        assert!(matches!(
+            unchanged.result,
+            MetadataResult::PartitionUnchanged { assignment }
+                if assignment.ownership_epoch == 1
+        ));
+        assert_eq!(
+            group
+                .partition_assignment_linearizable(11)
+                .await
+                .expect("read committed assignment"),
+            Some(assignment.clone())
+        );
+        assert_eq!(
+            group
+                .validate_partition_write_linearizable(PartitionWriteFence {
+                    partition_id: 11,
+                    source_node: NodeId::new(1),
+                    target_owner: NodeId::new(1),
+                    ownership_epoch: 1,
+                })
+                .await
+                .expect("read partition fence"),
+            Ok(assignment)
+        );
+        assert!(matches!(
+            group
+                .validate_partition_write_linearizable(PartitionWriteFence {
+                    partition_id: 11,
+                    source_node: NodeId::new(2),
+                    target_owner: NodeId::new(1),
+                    ownership_epoch: 1,
+                })
+                .await
+                .expect("read rejected partition fence"),
+            Err(PartitionFenceError::SourceNotCommitted { .. })
+        ));
+        assert!(matches!(
+            group
+                .validate_partition_write_linearizable(PartitionWriteFence {
+                    partition_id: 11,
+                    source_node: NodeId::new(1),
+                    target_owner: NodeId::new(1),
+                    ownership_epoch: 0,
+                })
+                .await
+                .expect("read stale partition fence"),
+            Err(PartitionFenceError::StaleEpoch {
+                current_epoch: 1,
+                ..
+            })
+        ));
+        assert!(group
+            .assign_partition_rendezvous("partition:11:invalid", 11, 2)
+            .await
+            .is_err());
+
+        group.shutdown().await.expect("shutdown metadata group");
+    }
+
     async fn local_group(
         id: NodeId,
         network: LocalNetworkFactory,
@@ -768,6 +975,54 @@ mod tests {
         .expect("start local metadata group");
         network.register(id, group.raft().clone()).await;
         group
+    }
+
+    #[tokio::test]
+    async fn live_assignment_proposals_prepare_changed_placement_instead_of_switching_owner() {
+        let network = LocalNetworkFactory::default();
+        let one = NodeId::new(1);
+        let two = NodeId::new(2);
+        let group = local_group(one, network.clone()).await;
+        let peer = local_group(two, network).await;
+        let wait = Duration::from_secs(3);
+        group
+            .bootstrap(BTreeMap::from([(one, node("one", 19001))]))
+            .await
+            .unwrap();
+        group.wait_for_leader(wait).await.unwrap();
+        group
+            .add_learner(two, node("two", 19002), wait)
+            .await
+            .unwrap();
+        let request = |id: &str, owner| MetadataRequest {
+            request_id: id.to_owned(),
+            command: MetadataCommand::V2(MetadataCommandV2::AssignPartition {
+                partition_id: 7,
+                owner,
+                replicas: BTreeSet::from([owner]),
+                expected_epoch: None,
+            }),
+        };
+        let first = group.write(request("initial", one)).await.unwrap();
+        let MetadataResult::PartitionAssigned { assignment, .. } = first.result else {
+            panic!("expected initial assignment");
+        };
+        let second = group.write(request("replan", two)).await.unwrap();
+        let MetadataResult::MigrationUpdated { migration } = second.result else {
+            panic!("expected a pending migration, not a new owner");
+        };
+        assert_eq!(migration.phase, crate::cluster::MigrationPhase::Prepare);
+        assert_eq!(migration.target_owner, two);
+        assert_eq!(
+            group.partition_migration_linearizable(7).await.unwrap(),
+            Some(migration)
+        );
+        assert_eq!(
+            group.partition_assignment_linearizable(7).await.unwrap(),
+            Some(assignment)
+        );
+        group.shutdown().await.unwrap();
+        peer.shutdown().await.unwrap();
     }
 
     #[tokio::test]

@@ -35,21 +35,24 @@
     - [x] 实现原子 write batch、日志追加/截断、last-purged、状态机 apply 和启动恢复
     - [x] 实现版本化 snapshot 构建、传输、安装、校验、压缩和旧日志清理
     - [x] 定义 fsync/WAL 策略、损坏检测、单进程目录锁和存储错误 fail-closed 语义
-  - [ ] 阶段 1：静态组网与节点间 RPC
-    - [ ] 增加 cluster 配置：node_id、advertise/listen 地址、初始成员、超时、心跳和 snapshot 阈值
-    - [ ] 实现 AppendEntries、Vote、InstallSnapshot 及管理 proposal 的认证节点间传输
-    - [ ] 支持静态节点发现、首次建群、已有集群加入、重启重新加入和地址变更拒绝/迁移规则
-    - [ ] 实现连接复用、请求超时、退避重试、并发上限和协议版本协商
-  - [ ] 阶段 2：分区所有权与 fencing
-    - [ ] 用 Raft 提交 partition assignment、owner、replica set 和单调递增 ownership epoch
-    - [ ] 使用 rendezvous hashing 生成候选分配，但仅以已提交的 Raft membership/assignment 为准
-    - [ ] 所有跨节点写入携带 partition epoch，旧 owner、旧 epoch 和未提交成员必须拒绝
-    - [ ] 定义迁移状态机：prepare、catch-up、cutover、cleanup，并保证失败可恢复
+  - [x] 阶段 1：静态组网与节点间 RPC
+    - [x] 增加 cluster 配置：node_id、advertise/listen 地址、初始成员、超时、心跳和 snapshot 阈值
+    - [x] 实现 AppendEntries、Vote、InstallSnapshot 及管理 proposal 的认证节点间传输
+    - [x] 支持静态节点发现、首次建群、已有集群加入、重启重新加入和地址变更拒绝/迁移规则
+    - [x] 实现连接复用、请求超时、退避重试、并发上限和协议版本协商
+  - [x] 阶段 2：分区所有权与 fencing（元数据层）
+    - [x] 用 Raft 提交 partition assignment、owner、replica set 和单调递增 ownership epoch
+    - [x] 使用 rendezvous hashing 生成候选分配，但仅以已提交的 Raft membership/assignment 为准
+    - [x] 所有跨节点写入携带 partition epoch，旧 owner、旧 epoch 和未提交成员必须拒绝
+    - [x] 定义可恢复的元数据迁移状态机：prepare、catch-up、cutover、cleanup；切换前可中止，只有 cutover 原子变更 owner/replicas 并递增 epoch。已验证 RocksDB 重启、快照安装及重复请求；实际 MQTT 业务数据追平留在阶段 3
   - [ ] 阶段 2：跨节点 MQTT 转发
-    - [ ] 实现基于 Quinn 的多路复用节点间 PUBLISH/ACK 转发，控制 RPC 与数据 RPC 分离
-    - [ ] 转发消息携带 message identity、publisher、QoS、retain、expiry、partition 和 ownership epoch
-    - [ ] 实现重试去重、超时、背压、每节点/分区有界队列和 stale-epoch 快速失败
+    - [x] 实现基于 Quinn 的多路复用节点间 PUBLISH/ACK 转发，控制 RPC 与数据 RPC 分离（显式 `ClusterRuntime::forward` 到 owner；普通 MQTT 入口尚不自动选路）
+    - [x] 转发消息携带 message identity、publisher、QoS、retain、expiry、partition 和 ownership epoch
+    - [x] 实现重试去重、超时、背压、每节点/分区有界队列和 stale-epoch 快速失败（`rustmq-forward/2`；排队到 ACK 共用总时限，仅在原连接重试；owner 进程内保留 60 秒回执，重复投递返回原结果，ID 内容冲突拒绝。已验证丢失/延迟 ACK、并发重放、取消返还配额及丢失 quorum 后的拒绝；不保证跨重启/迁移去重）
     - [ ] 保证 QoS 0 不进入全局 Raft 热路径，QoS 1/2 只提交需要持久化的状态转换
+      - [x] 显式转发不追加元数据日志；owner 对已到达的一批请求共用一次新的 quorum 读和本地 apply 等待，晚到请求不能复用。每条投递/重放仍在锁内验证成员、owner、epoch。已验证 leader/follower 两种 owner 各收 12 条并发 QoS 0 时校验轮数均少于 12，丢失 quorum 后不返回成功。
+      - [x] 本地出站 QoS 1/2 只为可恢复的 Control inflight、队列和阶段变化保存 Session；重复 PUBREC 仍回 PUBREL，不重复写盘。保留跨流淘汰 Control 队列项、retained 和零过期 Session 的 Will 恢复语义。
+      - [ ] 去掉每批对全局元数据多数派的依赖：实现能在 cutover、移除成员、隔离及重启后拒绝旧 owner 的分区级写入校验。不能用本地 TTL 缓存代替；业务状态的分区复制见阶段 3。
   - [ ] 阶段 3：业务状态复制
     - [ ] 复制 durable Session、Control Subscription、retained、pending/active Will 和离线队列
     - [ ] 复制出站 QoS 1/2 inflight phase、packet id、重试状态和 reconnect replay 边界
