@@ -5,7 +5,7 @@
 //! single-process development only.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Debug,
     io::Cursor,
     ops::RangeBounds,
@@ -25,9 +25,11 @@ use tokio::sync::{Mutex, RwLock};
 
 use super::{
     metadata::MetadataStateReader,
+    partition::{apply_partition_command, validate_partition_write},
     types::{
         MetadataCommand, MetadataCommandV1, MetadataNode, MetadataRaftConfig, MetadataRequest,
-        MetadataResponse, MetadataResult, MetadataValue, NodeId,
+        MetadataResponse, MetadataResult, MetadataValue, NodeId, PartitionAssignment,
+        PartitionFenceError, PartitionWriteFence,
     },
 };
 
@@ -152,7 +154,11 @@ struct MetadataState {
     last_membership: StoredMembership<NodeId, MetadataNode>,
     revision: u64,
     values: BTreeMap<String, MetadataValue>,
+    #[serde(default)]
+    partition_assignments: BTreeMap<u32, PartitionAssignment>,
     responses: BTreeMap<String, MetadataResponse>,
+    #[serde(default)]
+    partition_migrations: BTreeMap<u32, super::PartitionMigration>,
 }
 
 impl MetadataState {
@@ -171,6 +177,20 @@ impl MetadataState {
         } else {
             let result = match request.command {
                 MetadataCommand::V1(command) => self.apply_v1(command),
+                MetadataCommand::V2(command) => {
+                    let committed_nodes = self
+                        .last_membership
+                        .nodes()
+                        .map(|(id, _)| *id)
+                        .collect::<BTreeSet<_>>();
+                    apply_partition_command(
+                        &mut self.partition_assignments,
+                        &mut self.partition_migrations,
+                        &mut self.revision,
+                        &committed_nodes,
+                        command,
+                    )
+                }
             };
             MetadataResponse {
                 request_id: request.request_id.clone(),
@@ -284,6 +304,70 @@ impl MetadataStateReader for MemoryStateMachine {
         Box<dyn std::future::Future<Output = anyhow::Result<Option<MetadataValue>>> + Send + 'a>,
     > {
         Box::pin(async move { Ok(self.get(key).await) })
+    }
+
+    fn partition_assignment(
+        &self,
+        partition_id: u32,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = anyhow::Result<Option<PartitionAssignment>>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            Ok(self
+                .state
+                .read()
+                .await
+                .partition_assignments
+                .get(&partition_id)
+                .cloned())
+        })
+    }
+
+    fn partition_migration(
+        &self,
+        partition_id: u32,
+    ) -> super::metadata::MetadataStateFuture<'_, Option<super::PartitionMigration>> {
+        Box::pin(async move {
+            Ok(self
+                .state
+                .read()
+                .await
+                .partition_migrations
+                .get(&partition_id)
+                .cloned())
+        })
+    }
+
+    fn validate_partition_write(
+        &self,
+        fence: PartitionWriteFence,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = anyhow::Result<
+                        std::result::Result<PartitionAssignment, PartitionFenceError>,
+                    >,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let state = self.state.read().await;
+            let committed_nodes = state
+                .last_membership
+                .nodes()
+                .map(|(id, _)| *id)
+                .collect::<BTreeSet<_>>();
+            Ok(validate_partition_write(
+                &state.partition_assignments,
+                &committed_nodes,
+                fence,
+            ))
+        })
     }
 }
 

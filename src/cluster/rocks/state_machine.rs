@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Cursor},
     path::Path,
     sync::{
@@ -23,8 +23,11 @@ use super::{
     CF_STATE_MACHINE,
 };
 use crate::cluster::{
-    metadata::MetadataStateReader, MetadataCommand, MetadataCommandV1, MetadataNode,
-    MetadataRaftConfig, MetadataRequest, MetadataResponse, MetadataResult, MetadataValue, NodeId,
+    metadata::MetadataStateReader,
+    partition::{apply_partition_command, validate_partition_write},
+    MetadataCommand, MetadataCommandV1, MetadataNode, MetadataRaftConfig, MetadataRequest,
+    MetadataResponse, MetadataResult, MetadataValue, NodeId, PartitionAssignment,
+    PartitionFenceError, PartitionMigration, PartitionWriteFence,
 };
 
 const APPLICATION_KEY: &[u8] = b"application";
@@ -49,7 +52,11 @@ struct PersistedSnapshotRecord {
 struct PersistedApplicationState {
     revision: u64,
     values: BTreeMap<String, MetadataValue>,
+    #[serde(default)]
+    partition_assignments: BTreeMap<u32, PartitionAssignment>,
     responses: BTreeMap<String, MetadataResponse>,
+    #[serde(default)]
+    partition_migrations: BTreeMap<u32, PartitionMigration>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -75,6 +82,20 @@ impl RocksMachineState {
         } else {
             let result = match request.command {
                 MetadataCommand::V1(command) => self.apply_v1(command),
+                MetadataCommand::V2(command) => {
+                    let committed_nodes = self
+                        .last_membership
+                        .nodes()
+                        .map(|(id, _)| *id)
+                        .collect::<BTreeSet<_>>();
+                    apply_partition_command(
+                        &mut self.application.partition_assignments,
+                        &mut self.application.partition_migrations,
+                        &mut self.application.revision,
+                        &committed_nodes,
+                        command,
+                    )
+                }
             };
             MetadataResponse {
                 request_id: request.request_id.clone(),
@@ -268,6 +289,40 @@ impl RocksStateMachine {
         })
     }
 
+    /// A nonblocking hint for rejecting obsolete requests, never a positive write fence.
+    pub(crate) fn try_applied_epoch(&self, partition: u32) -> Result<Option<u64>> {
+        self.store.ensure_healthy()?;
+        Ok(self.state.try_read().ok().and_then(|state| {
+            state
+                .application
+                .partition_assignments
+                .get(&partition)
+                .map(|a| a.ownership_epoch)
+        }))
+    }
+
+    /// Hold the local assignment stable through the synchronous owner-side dispatch.
+    pub(crate) async fn with_partition_fence<T>(
+        &self,
+        read_index: u64,
+        fence: PartitionWriteFence,
+        dispatch: impl FnOnce() -> T,
+    ) -> Result<std::result::Result<T, PartitionFenceError>> {
+        let state = self.state.read().await;
+        self.store.ensure_healthy()?;
+        anyhow::ensure!(
+            state
+                .last_applied
+                .is_some_and(|log| log.index >= read_index),
+            "owner has not applied the confirmed metadata read index"
+        );
+        let members = state.last_membership.nodes().map(|(id, _)| *id).collect();
+        Ok(
+            validate_partition_write(&state.application.partition_assignments, &members, fence)
+                .map(|_| dispatch()),
+        )
+    }
+
     fn persist(&self, state: &RocksMachineState) -> Result<(), io::Error> {
         let mut batch = WriteBatch::default();
         self.put_state(&mut batch, state)?;
@@ -385,6 +440,75 @@ impl MetadataStateReader for RocksStateMachine {
         Box::pin(async move {
             self.store.ensure_healthy().map_err(anyhow::Error::from)?;
             Ok(self.state.read().await.application.values.get(key).cloned())
+        })
+    }
+
+    fn partition_assignment(
+        &self,
+        partition_id: u32,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = anyhow::Result<Option<PartitionAssignment>>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            self.store.ensure_healthy().map_err(anyhow::Error::from)?;
+            Ok(self
+                .state
+                .read()
+                .await
+                .application
+                .partition_assignments
+                .get(&partition_id)
+                .cloned())
+        })
+    }
+
+    fn partition_migration(
+        &self,
+        partition_id: u32,
+    ) -> crate::cluster::metadata::MetadataStateFuture<'_, Option<PartitionMigration>> {
+        Box::pin(async move {
+            self.store.ensure_healthy()?;
+            Ok(self
+                .state
+                .read()
+                .await
+                .application
+                .partition_migrations
+                .get(&partition_id)
+                .cloned())
+        })
+    }
+
+    fn validate_partition_write(
+        &self,
+        fence: PartitionWriteFence,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = anyhow::Result<
+                        std::result::Result<PartitionAssignment, PartitionFenceError>,
+                    >,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            self.store.ensure_healthy().map_err(anyhow::Error::from)?;
+            let state = self.state.read().await;
+            let committed_nodes = state
+                .last_membership
+                .nodes()
+                .map(|(id, _)| *id)
+                .collect::<BTreeSet<_>>();
+            Ok(validate_partition_write(
+                &state.application.partition_assignments,
+                &committed_nodes,
+                fence,
+            ))
         })
     }
 }
@@ -766,7 +890,10 @@ fn io_error(error: impl std::fmt::Display) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, time::Duration};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        time::Duration,
+    };
 
     use openraft::{
         storage::{RaftLogStorage, RaftStateMachine},
@@ -774,7 +901,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::cluster::{DisconnectedNetworkFactory, MetadataGroup};
+    use crate::cluster::{
+        DisconnectedNetworkFactory, MetadataCommandV2, MetadataGroup, PartitionAssignment,
+    };
 
     fn node() -> MetadataNode {
         MetadataNode {
@@ -798,6 +927,28 @@ mod tests {
             .validate()
             .expect("valid Raft config"),
         )
+    }
+
+    #[test]
+    fn legacy_application_state_defaults_partition_assignments() {
+        #[derive(Serialize)]
+        struct LegacyApplicationState {
+            revision: u64,
+            values: BTreeMap<String, MetadataValue>,
+            responses: BTreeMap<String, MetadataResponse>,
+        }
+
+        let encoded = rmp_serde::to_vec_named(&LegacyApplicationState {
+            revision: 7,
+            values: BTreeMap::new(),
+            responses: BTreeMap::new(),
+        })
+        .expect("encode legacy application state");
+        let decoded: PersistedApplicationState =
+            rmp_serde::from_slice(&encoded).expect("decode legacy application state");
+        assert_eq!(decoded.revision, 7);
+        assert!(decoded.partition_assignments.is_empty());
+        assert!(decoded.partition_migrations.is_empty());
     }
 
     #[tokio::test]
@@ -900,6 +1051,29 @@ mod tests {
             matches!(response.result, MetadataResult::Applied { revision: 1, .. }),
             "unexpected response: {response:?}"
         );
+        let assignment_response = group
+            .write(MetadataRequest {
+                request_id: "recovery:partition:1".to_owned(),
+                command: MetadataCommand::V2(MetadataCommandV2::AssignPartition {
+                    partition_id: 9,
+                    owner: NodeId::new(1),
+                    replicas: BTreeSet::from([NodeId::new(1)]),
+                    expected_epoch: Some(0),
+                }),
+            })
+            .await
+            .expect("write partition assignment");
+        assert!(matches!(
+            assignment_response.result,
+            MetadataResult::PartitionAssigned {
+                assignment: PartitionAssignment {
+                    ownership_epoch: 1,
+                    revision: 2,
+                    ..
+                },
+                previous: None,
+            }
+        ));
         group.shutdown().await.expect("shutdown first group");
         drop(group);
         drop(state);
@@ -931,6 +1105,19 @@ mod tests {
             Some(MetadataValue {
                 revision: 1,
                 value: b"persistent".to_vec(),
+            })
+        );
+        assert_eq!(
+            recovered
+                .partition_assignment_linearizable(9)
+                .await
+                .expect("read recovered partition assignment"),
+            Some(PartitionAssignment {
+                partition_id: 9,
+                owner: NodeId::new(1),
+                replicas: BTreeSet::from([NodeId::new(1)]),
+                ownership_epoch: 1,
+                revision: 2,
             })
         );
         let duplicate = recovered

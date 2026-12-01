@@ -157,5 +157,70 @@ writer_queue_capacity = 1024
 # Environment overrides: RUSTMQ_PERSISTENCE_ENABLED, RUSTMQ_PERSISTENCE_PATH,
 # RUSTMQ_PERSISTENCE_SYNC, and RUSTMQ_PERSISTENCE_WRITER_QUEUE_CAPACITY.
 
+[cluster]
+# Static OpenRaft metadata-group configuration. Cluster startup opens RocksDB and
+# authenticates every RPC before MQTT/HTTP listeners bind. This only replicates Raft
+# metadata; MQTT sessions and business state remain node-local until later milestones.
+# Every cluster RPC requires mutual TLS and the configured per-node certificate hash.
+enabled = false
+# Set true on exactly one node only for the first initialization. It is idempotent
+# after that node has persisted Raft state, but must remain false on other nodes.
+bootstrap = false
+node_id = 0
+# The broker also binds a separate Quinn UDP endpoint on listen_addr. Forwarding
+# members need UDP as well as TCP at their advertised rpc_addr; MQTT QUIC is separate.
+listen_addr = "0.0.0.0:18700"
+advertise_addr = "127.0.0.1:18700"
+data_dir = "data/cluster"
+# certfile = "/run/secrets/rustmq-cluster-node.pem"
+# keyfile = "/run/secrets/rustmq-cluster-node.key"
+# cacertfile = "/run/secrets/rustmq-cluster-ca.pem"
+connect_timeout_ms = 1000
+rpc_timeout_ms = 5000
+startup_timeout_ms = 30000
+learner_catch_up_timeout_ms = 30000
+retry_backoff_min_ms = 100
+retry_backoff_max_ms = 5000
+heartbeat_interval_ms = 500
+election_timeout_min_ms = 1500
+election_timeout_max_ms = 3000
+snapshot_threshold = 10000
+snapshot_max_chunk_bytes = 3145728
+max_rpc_frame_bytes = 16777216
+max_inflight_rpcs = 64
+# Sender limits count active and waiting logical forwards, including retries. A full
+# queue rejects immediately. Across all destinations at most max_inflight_rpcs +
+# forward_node_capacity logical forwards may be admitted at once.
+forward_node_capacity = 128
+# Per (destination, partition); must not exceed forward_node_capacity.
+forward_partition_capacity = 32
+# Maximum live receipts plus in-progress owner dispatches. Receipts live for 60 s;
+# a full ledger returns Unavailable rather than evicting a still-retryable result.
+# Size this for peak distinct forwards per second times 60, plus concurrent dispatches.
+forward_dedup_capacity = 65536
+# Keep node_id stable across restarts. rpc_addr must be a reachable IP address;
+# hostnames and unspecified addresses such as 0.0.0.0 are rejected. The local entry
+# must match node_id and advertise_addr. All configured entries are desired voters.
+# A leader adds newly configured members as learners, waits for catch-up, then promotes
+# them. Never remove an already committed member from this list or change its address
+# directly: remove it through Raft first, update every node's config, then re-add it.
+# [[cluster.initial_members]]
+# node_id = 1
+# name = "rustmq-1"
+# rpc_addr = "10.0.0.11:18700"
+# certificate_sha256 = "<64 lowercase or uppercase hex characters>"
+# [[cluster.initial_members]]
+# node_id = 2
+# name = "rustmq-2"
+# rpc_addr = "10.0.0.12:18700"
+# certificate_sha256 = "<64 lowercase or uppercase hex characters>"
+# [[cluster.initial_members]]
+# node_id = 3
+# name = "rustmq-3"
+# rpc_addr = "10.0.0.13:18700"
+# certificate_sha256 = "<64 lowercase or uppercase hex characters>"
+# Scalar settings have RUSTMQ_CLUSTER_* environment overrides. Keep the static
+# initial_members list in TOML so operators can review the complete bootstrap set.
+
 [node]
 id = "rustmq@localhost"
