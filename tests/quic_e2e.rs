@@ -1,3 +1,6 @@
+#[path = "support/management_http.rs"]
+mod management_http;
+
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use quinn::{crypto::rustls::QuicClientConfig, Endpoint};
@@ -835,5 +838,110 @@ async fn banned_quic_data_stream_publisher_is_filtered() {
     );
 
     connection.close(0_u32.into(), b"done");
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn quic_data_and_control_use_the_same_managed_authorization_cache() {
+    let mut fixture = quic_config();
+    let keys = fixture._directory.path().join("keys");
+    std::fs::write(&keys, "").unwrap();
+    fixture.config.management = management_http::management_config(&keys).management;
+    fixture.config.authorization.cache_capacity = 2;
+    let running = spawn(fixture.config, Broker::new()).await.unwrap();
+    let path = "/api/v5/clients/quic-cache/authorization/cache";
+    let cache = async |method: &str| {
+        management_http::request(
+            running.http_addr,
+            method,
+            path,
+            "static-admin",
+            "static-secret",
+            "",
+        )
+        .await
+    };
+    let (_endpoint, connection) =
+        connect_quic(running.mqtt_quic_addr.unwrap(), &fixture.certificate_der).await;
+    let (mut control, mut crx) = connection.open_bi().await.unwrap();
+    control
+        .write_all(&connect_packet("quic-cache"))
+        .await
+        .unwrap();
+    assert_eq!(read_packet(&mut crx).await, [0x20, 2, 0, 0]);
+    control
+        .write_all(&subscribe_packet(1, "old"))
+        .await
+        .unwrap();
+    assert_eq!(read_packet(&mut crx).await, [0x90, 3, 0, 1, 0]);
+    let (mut data, mut drx) = connection.open_bi().await.unwrap();
+    data.write_all(&publish_qos1(2, "data", b"a"))
+        .await
+        .unwrap();
+    assert_eq!(read_packet(&mut drx).await, [0x40, 2, 0, 2]);
+    control
+        .write_all(&subscribe_packet(3, "new"))
+        .await
+        .unwrap();
+    assert_eq!(read_packet(&mut crx).await, [0x90, 3, 0, 3, 0]);
+    let topics = async || {
+        let (status, body) = cache("GET").await;
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<Vec<serde_json::Value>>(&body)
+            .unwrap()
+            .into_iter()
+            .map(|row| row["topic"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(topics().await, ["new", "data"]); // "old" evicted across streams
+    assert_eq!(cache("DELETE").await, (204, String::new()));
+    data.write_all(&publish_qos1(4, "data", b"b"))
+        .await
+        .unwrap();
+    assert_eq!(read_packet(&mut drx).await, [0x40, 2, 0, 4]);
+    assert_eq!(topics().await, ["data"]);
+    connection.close(0_u32.into(), b"done");
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn managed_keepalive_counts_quic_data_activity_on_the_control_connection() {
+    let mut fixture = quic_config();
+    let keys = fixture._directory.path().join("keys");
+    std::fs::write(&keys, "").unwrap();
+    fixture.config.management = management_http::management_config(&keys).management;
+    // Only MQTT, not the transport's idle timeout, may close this connection during the test.
+    fixture.config.mqtt_quic.idle_timeout_ms = 60_000;
+    let running = spawn(fixture.config, Broker::new()).await.unwrap();
+    let (_endpoint, connection) =
+        connect_quic(running.mqtt_quic_addr.unwrap(), &fixture.certificate_der).await;
+    let (mut control, mut crx) = connection.open_bi().await.unwrap();
+    control
+        .write_all(&connect_packet("quic-keepalive"))
+        .await
+        .unwrap();
+    assert_eq!(read_packet(&mut crx).await, [0x20, 2, 0, 0]);
+    let (status, body) = management_http::request(
+        running.http_addr,
+        "PUT",
+        "/api/v5/clients/quic-keepalive/keepalive",
+        "static-admin",
+        "static-secret",
+        r#"{"interval":1}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (mut data, mut drx) = connection.open_bi().await.unwrap();
+    // No further input on the control stream. Data must keep it alive beyond 1.5s.
+    for id in 1..=4 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        data.write_all(&publish_qos1(id, "quic/alive", b"x"))
+            .await
+            .unwrap();
+        assert_eq!(read_packet(&mut drx).await, [0x40, 2, 0, id as u8]);
+    }
+    tokio::time::timeout(Duration::from_secs(4), connection.closed())
+        .await
+        .expect("idle QUIC MQTT connection did not time out");
     running.shutdown().await.unwrap();
 }

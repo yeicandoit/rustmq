@@ -7,8 +7,9 @@ use rustmq::{
     broker::{Broker, Outbound, SubscriptionOptions},
     cluster::{
         forward::{topic_partition, ForwardPublish, ForwardPublisher, ForwardStatus},
-        ClusterRuntime, MetadataCommand, MetadataCommandV1, MetadataCommandV2, MetadataRequest,
-        MetadataResult, MigrationPhase, NodeId, PartitionFenceError,
+        ClusterNetworkFactory, ClusterRuntime, MetadataCommand, MetadataCommandV1,
+        MetadataCommandV2, MetadataRequest, MetadataResult, MigrationPhase, NodeId,
+        PartitionFenceError,
     },
     config::{ClusterConfig, ClusterMemberConfig},
     protocol::Packet,
@@ -110,6 +111,10 @@ fn cluster_config(
 }
 
 fn certificate_fixture() -> (tempfile::TempDir, PathBuf, Identity, Identity) {
+    let (directory, ca_path, [one, two]) = identities(["node-1", "node-2"]);
+    (directory, ca_path, one, two)
+}
+fn identities<const N: usize>(names: [&str; N]) -> (tempfile::TempDir, PathBuf, [Identity; N]) {
     let directory = tempfile::tempdir().unwrap();
     let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -122,9 +127,8 @@ fn certificate_fixture() -> (tempfile::TempDir, PathBuf, Identity, Identity) {
     let ca_certificate = ca_params.self_signed(&ca_key).unwrap();
     let ca_path = directory.path().join("cluster-ca.pem");
     std::fs::write(&ca_path, ca_certificate.pem()).unwrap();
-    let node1 = issue_identity(directory.path(), "node-1", &ca_certificate, &ca_key);
-    let node2 = issue_identity(directory.path(), "node-2", &ca_certificate, &ca_key);
-    (directory, ca_path, node1, node2)
+    let nodes = names.map(|name| issue_identity(directory.path(), name, &ca_certificate, &ca_key));
+    (directory, ca_path, nodes)
 }
 
 #[tokio::test]
@@ -333,6 +337,11 @@ async fn assign_forward_partition(
         .await
         .unwrap();
     assert_shared_forward_rounds(follower, leader, old_epoch).await;
+    assert_eq!(
+        leader.forward_witness_rounds(),
+        0,
+        "a singleton replica cannot fence a two-voter cluster"
+    );
     assert_eq!(group.local_status().last_log_index, Some(placement_log));
 
     let result = write(
@@ -340,7 +349,7 @@ async fn assign_forward_partition(
         MetadataCommandV2::PlanPartition {
             partition_id: 7,
             owner: follower_id,
-            replicas: [follower_id].into(),
+            replicas: [leader_id, follower_id].into(),
             expected_epoch: Some(old_epoch),
         },
     )
@@ -352,6 +361,7 @@ async fn assign_forward_partition(
     };
     for (id, phase) in [
         ("catch-up", MigrationPhase::CatchUp),
+        ("seal", MigrationPhase::Sealing),
         ("cutover", MigrationPhase::Cutover),
     ] {
         let result = write(
@@ -524,7 +534,12 @@ async fn concurrent_forwards_to_follower_route_and_retain_only_with_current_auth
     assert_eq!(delivered.topic, qos1.topic);
     assert_eq!(delivered.payload.as_ref(), qos1.payload.as_slice());
 
+    let witness_before = follower.forward_witness_rounds();
     assert_shared_forward_rounds(&leader, &follower, epoch).await;
+    assert!(
+        follower.forward_witness_rounds() > witness_before,
+        "the assigned replicas should confirm a stable prefix without a leader read barrier"
+    );
 
     let conflict = ForwardPublish {
         payload: b"conflicting payload".to_vec(),
@@ -773,4 +788,508 @@ async fn restart_rejects_committed_address_change_without_remove_and_readd() {
             .contains("address changes require explicit remove"),
         "unexpected address-change error: {error:#}"
     );
+}
+
+async fn three_node_cluster() -> (tempfile::TempDir, [ClusterConfig; 3], [ClusterRuntime; 3]) {
+    let names = ["node-1", "node-2", "node-3"];
+    let (dir, ca, ids) = identities(names);
+    let members = [0, 1, 2].map(|i| Member {
+        node_id: i as u64 + 1,
+        name: names[i],
+        rpc_addr: reserve_address(),
+        certificate_sha256: ids[i].certificate_sha256.clone(),
+    });
+    let configs = [0, 1, 2].map(|i| {
+        cluster_config(
+            members[i].node_id,
+            i == 0,
+            members[i].rpc_addr,
+            dir.path().join(names[i]),
+            &ids[i],
+            ca.clone(),
+            &members,
+        )
+    });
+    let nodes = start_three(&configs).await;
+    (dir, configs, nodes)
+}
+async fn start_three(configs: &[ClusterConfig; 3]) -> [ClusterRuntime; 3] {
+    let (a, b, c) = tokio::join!(
+        ClusterRuntime::start(&configs[0]),
+        ClusterRuntime::start(&configs[1]),
+        ClusterRuntime::start(&configs[2])
+    );
+    [a, b, c].map(|node| node.unwrap().unwrap())
+}
+#[tokio::test]
+async fn two_followers_confirm_a_forward_without_the_metadata_leader() {
+    let (_dir, _configs, mut nodes) = three_node_cluster().await;
+    for n in &mut nodes {
+        n.bind_forwarding(Broker::new(), 1024).await.unwrap();
+    }
+    let leader_id = nodes[0].group().local_status().leader.unwrap();
+    let leader = &nodes[leader_id.get() as usize - 1];
+    let replicas: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.group().local_status().node_id != leader_id)
+        .collect();
+    let (owner, sender) = (replicas[0], replicas[1]);
+    let owner_id = owner.group().local_status().node_id;
+    let assignment = leader
+        .group()
+        .write(MetadataRequest {
+            request_id: "followers-only".into(),
+            command: MetadataCommand::V2(MetadataCommandV2::AssignPartition {
+                partition_id: 7,
+                owner: owner_id,
+                replicas: [owner_id, sender.group().local_status().node_id].into(),
+                expected_epoch: Some(0),
+            }),
+        })
+        .await
+        .unwrap();
+    let MetadataResult::PartitionAssigned { assignment, .. } = assignment.result else {
+        panic!("assignment failed")
+    };
+    let index = leader.group().local_status().last_log_index;
+    for n in &replicas {
+        n.group()
+            .wait(Some(Duration::from_secs(5)))
+            .applied_index_at_least(index, "replica applied placement")
+            .await
+            .unwrap();
+    }
+    let publish = forward_publish(assignment.ownership_epoch, 71, "publisher", "forward/one-3");
+    assert!(matches!(
+        sender.forward(owner_id, &publish).await.unwrap().status,
+        ForwardStatus::Accepted { .. }
+    ));
+    assert_eq!(owner.forward_witness_rounds(), 1);
+    assert_eq!(leader.group().local_status().last_log_index, index);
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sealed_follower_requires_live_confirmation_before_rpc_cutover() {
+    let (_dir, configs, nodes) = three_node_cluster().await;
+    let leader_id = nodes[0].group().local_status().leader.unwrap();
+    let mut nodes = Vec::from(nodes);
+    let mut leader = nodes.remove(leader_id.get() as usize - 1);
+    let mut source = nodes.pop().unwrap();
+    let mut target = nodes.pop().unwrap();
+    let source_id = source.group().local_status().node_id;
+    let target_id = target.group().local_status().node_id;
+    let source_config = &configs[source_id.get() as usize - 1];
+    let mut client_config = configs[target_id.get() as usize - 1].clone();
+    // Let the leader's inner ConfirmSeal RPC time out before the outer Proposal.
+    client_config.rpc_timeout_ms *= 5;
+    let client = ClusterNetworkFactory::new(&client_config).unwrap();
+    let broker = Broker::new();
+    target.bind_forwarding(broker.clone(), 1024).await.unwrap();
+    source.bind_forwarding(Broker::new(), 1024).await.unwrap();
+    leader.bind_forwarding(Broker::new(), 1024).await.unwrap();
+    let group = leader.group();
+    let write = |id: &str, command| {
+        group.write(MetadataRequest {
+            request_id: id.into(),
+            command: MetadataCommand::V2(command),
+        })
+    };
+    let replicas = [source_id, target_id].into();
+    let MetadataResult::PartitionAssigned { assignment, .. } = write(
+        "place",
+        MetadataCommandV2::AssignPartition {
+            partition_id: 7,
+            owner: source_id,
+            replicas,
+            expected_epoch: Some(0),
+        },
+    )
+    .await
+    .unwrap()
+    .result
+    else {
+        panic!("expected source placement")
+    };
+    let wait_applied = async |node: &ClusterRuntime| {
+        node.group()
+            .wait(Some(Duration::from_secs(5)))
+            .applied_index_at_least(
+                group.local_status().last_log_index,
+                "applied placement or migration",
+            )
+            .await
+            .unwrap();
+    };
+    wait_applied(&source).await;
+    wait_applied(&target).await;
+    let epoch = assignment.ownership_epoch;
+    let publish = |id| forward_publish(epoch, id, "publisher", "forward/one-3");
+    let original = publish(1);
+    assert!(matches!(
+        leader.forward(source_id, &original).await.unwrap().status,
+        ForwardStatus::Accepted { .. }
+    ));
+    let MetadataResult::MigrationUpdated { migration } = write(
+        "move",
+        MetadataCommandV2::PlanPartition {
+            partition_id: 7,
+            owner: target_id,
+            replicas: assignment.replicas.clone(),
+            expected_epoch: Some(epoch),
+        },
+    )
+    .await
+    .unwrap()
+    .result
+    else {
+        panic!("expected migration plan")
+    };
+    let migration_id = migration.migration_id;
+    for (id, phase) in [
+        ("catch-up", MigrationPhase::CatchUp),
+        ("seal", MigrationPhase::Sealing),
+    ] {
+        let result = write(
+            id,
+            MetadataCommandV2::AdvanceMigration {
+                partition_id: 7,
+                migration_id,
+                phase,
+            },
+        )
+        .await
+        .unwrap()
+        .result;
+        assert!(
+            matches!(result, MetadataResult::MigrationUpdated { migration } if migration.phase == phase)
+        );
+    }
+    wait_applied(&source).await;
+    let assert_sealed = async |request: &ForwardPublish| {
+        let ack = leader.forward(source_id, request).await.unwrap();
+        assert_eq!(ack.message_id, request.message_id);
+        assert_eq!(
+            ack.status,
+            ForwardStatus::Fenced {
+                error: PartitionFenceError::PartitionSealed {
+                    partition_id: 7,
+                    migration_id
+                }
+            }
+        );
+    };
+    assert_sealed(&original).await;
+    assert_sealed(&publish(2)).await;
+    source.shutdown().await.unwrap();
+
+    let current = async || {
+        group
+            .partition_assignment_linearizable(7)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(current().await, assignment); // The surviving voters still have quorum.
+    let cutover = MetadataRequest {
+        request_id: "cutover".into(),
+        command: MetadataCommand::V4Cutover {
+            partition_id: 7,
+            migration_id,
+            sealed_source: Some(source_id),
+        },
+    };
+    let err = client
+        .proposal(leader_id, cutover.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("remote metadata proposal failed:"),
+        "expected leader rejection, got {err:#}"
+    );
+    assert_eq!(current().await, assignment);
+    assert_eq!(
+        group
+            .partition_migration_linearizable(7)
+            .await
+            .unwrap()
+            .unwrap()
+            .phase,
+        MigrationPhase::Sealing
+    );
+
+    let mut source = ClusterRuntime::start(source_config).await.unwrap().unwrap();
+    source.bind_forwarding(Broker::new(), 1024).await.unwrap();
+    assert_sealed(&original).await;
+    assert_sealed(&publish(3)).await;
+    let receipt = client.proposal(leader_id, cutover.clone()).await.unwrap();
+    assert!(
+        matches!(&receipt.result, MetadataResult::MigrationUpdated { migration } if migration.phase == MigrationPhase::Cutover && migration.migration_id == migration_id)
+    );
+    let moved = current().await;
+    assert_eq!((moved.owner, moved.ownership_epoch), (target_id, epoch + 1));
+    assert_eq!(client.proposal(leader_id, cutover).await.unwrap(), receipt);
+    assert_eq!(current().await, moved);
+    wait_applied(&target).await;
+    let (tx, mut deliveries) = mpsc::channel(1);
+    let (close, _close_rx) = mpsc::channel(1);
+    broker.register("sub", false, tx, close);
+    broker.subscribe("sub", &original.topic, 0).unwrap();
+    let next = forward_publish(moved.ownership_epoch, 4, "publisher", &original.topic);
+    assert_eq!(
+        leader.forward(target_id, &next).await.unwrap().status,
+        ForwardStatus::Accepted {
+            matched: 1,
+            accepted: 1,
+            retained: true
+        }
+    );
+    let Outbound::Packet(Packet::Publish(delivered)) = deliveries.try_recv().unwrap() else {
+        panic!("expected target delivery")
+    };
+    assert_eq!(delivered.topic, next.topic);
+    assert_eq!(delivered.payload.as_ref(), next.payload.as_slice());
+    for node in [source, target, leader] {
+        node.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn member_removal_waits_for_offline_owner_and_fences_forwards() {
+    let (_dir, configs, nodes) = three_node_cluster().await;
+    let leader_id = nodes[0].group().local_status().leader.unwrap();
+    let mut nodes = Vec::from(nodes);
+    let mut leader = nodes.remove(leader_id.get() as usize - 1);
+    let mut a = nodes.pop().unwrap();
+    let b = nodes.pop().unwrap();
+    let a_id = a.group().local_status().node_id;
+    let b_id = b.group().local_status().node_id;
+    leader.bind_forwarding(Broker::new(), 1024).await.unwrap();
+    a.bind_forwarding(Broker::new(), 1024).await.unwrap();
+    let group = leader.group();
+
+    let client = ClusterNetworkFactory::new(&configs[a_id.get() as usize - 1]).unwrap();
+    let err = client
+        .proposal(
+            leader_id,
+            MetadataRequest {
+                request_id: "forged-removal".into(),
+                command: MetadataCommand::V5BeginRemoval {
+                    node_id: a_id,
+                    expected_membership: openraft::LogId::new(
+                        openraft::CommittedLeaderId::new(1, leader_id),
+                        1,
+                    ),
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "remote metadata proposal failed: member revocation requires remove_node"
+    );
+    assert_eq!(group.member_removal_linearizable().await.unwrap(), None);
+
+    let place = async |owner, topic: &str| {
+        let partition_id = topic_partition(topic);
+        let result = group
+            .write(MetadataRequest {
+                request_id: format!("place/{partition_id}"),
+                command: MetadataCommand::V2(MetadataCommandV2::AssignPartition {
+                    partition_id,
+                    owner,
+                    replicas: [owner].into(),
+                    expected_epoch: Some(0),
+                }),
+            })
+            .await
+            .unwrap()
+            .result;
+        let MetadataResult::PartitionAssigned { assignment, .. } = result else {
+            panic!("could not place partition {partition_id}: {result:?}")
+        };
+        assert_eq!(assignment.owner, owner);
+        ForwardPublish {
+            partition_id,
+            ..forward_publish(assignment.ownership_epoch, 1, "publisher", topic)
+        }
+    };
+    let to_a = place(a_id, "removal/to-a").await;
+    let from_a = place(leader_id, "removal/from-a").await;
+    place(b_id, "removal/offline").await;
+    let wait_applied = async |node: &ClusterRuntime| {
+        node.group()
+            .wait(Some(Duration::from_secs(5)))
+            .applied_index_at_least(
+                group.local_status().last_log_index,
+                "owner applied metadata",
+            )
+            .await
+            .unwrap();
+    };
+    wait_applied(&a).await;
+    wait_applied(&b).await;
+    // These exact requests have receipts on different live owners.
+    for (sender, owner, request) in [(&leader, a_id, &to_a), (&a, leader_id, &from_a)] {
+        assert!(matches!(
+            sender.forward(owner, request).await.unwrap().status,
+            ForwardStatus::Accepted { retained: true, .. }
+        ));
+    }
+    b.shutdown().await.unwrap();
+    let err = group.remove_node(a_id).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains(&format!("owner {b_id} has not confirmed removal of {a_id}")),
+        "{err:#}"
+    );
+    assert!(group
+        .members_linearizable()
+        .await
+        .unwrap()
+        .iter()
+        .any(|m| m.id == a_id && m.voter));
+    let pending = group.member_removal_linearizable().await.unwrap().unwrap();
+    assert_eq!(pending.node_id, a_id);
+    assert!(pending.generation > 0);
+    assert_eq!(pending.owners, [a_id, b_id, leader_id].into());
+    // A competing removal cannot replace the frozen plan.
+    assert!(group.remove_node(b_id).await.is_err());
+    assert_eq!(
+        group.member_removal_linearizable().await.unwrap(),
+        Some(pending.clone())
+    );
+    wait_applied(&a).await;
+    let check_fences = async |sender: &ClusterRuntime,
+                              owner,
+                              original: &ForwardPublish,
+                              fresh_id: u128,
+                              error: PartitionFenceError| {
+        let fresh = ForwardPublish {
+            message_id: fresh_id.to_be_bytes(),
+            ..original.clone()
+        };
+        for request in [original, &fresh] {
+            let ack = sender.forward(owner, request).await.unwrap();
+            assert_eq!(ack.message_id, request.message_id);
+            assert_eq!(
+                ack.status,
+                ForwardStatus::Fenced {
+                    error: error.clone()
+                }
+            );
+        }
+    };
+    let revoking = PartitionFenceError::MemberRevoking {
+        node_id: a_id,
+        generation: pending.generation,
+    };
+    check_fences(&leader, a_id, &to_a, 2, revoking.clone()).await;
+    check_fences(&a, leader_id, &from_a, 2, revoking).await;
+
+    let b = ClusterRuntime::start(&configs[b_id.get() as usize - 1])
+        .await
+        .unwrap()
+        .unwrap();
+    wait_applied(&b).await;
+    assert!(group.remove_node(a_id).await.unwrap());
+    assert_eq!(group.member_removal_linearizable().await.unwrap(), None);
+    assert!(!group.remove_node(a_id).await.unwrap());
+    check_fences(
+        &a,
+        leader_id,
+        &from_a,
+        3,
+        PartitionFenceError::SourceNotCommitted { source_node: a_id },
+    )
+    .await;
+    for node in [a, b, leader] {
+        node.shutdown().await.unwrap();
+    }
+}
+
+#[test]
+fn full_restart_resumes_pending_removal_without_promoting_the_learner() {
+    // Drop the first executor as on process exit, including Raft replication
+    // workers for the offline learner that may still be unwinding after shutdown.
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let (_dir, cfg, id, pending) = runtime().block_on(async {
+        let (_dir, cfg, nodes) = three_node_cluster().await;
+        let leader_id = nodes[0].group().local_status().leader.unwrap();
+        let mut nodes = Vec::from(nodes);
+        let leader = nodes.remove(leader_id.get() as usize - 1);
+        let retiring = nodes.pop().unwrap();
+        let other = nodes.pop().unwrap();
+        let id = retiring.group().local_status().node_id;
+        let group = leader.group();
+        group
+            .set_voters(
+                [leader_id, other.group().local_status().node_id].into(),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+        let result = group
+            .write(MetadataRequest {
+                request_id: "place-on-learner".into(),
+                command: MetadataCommand::V2(MetadataCommandV2::AssignPartition {
+                    partition_id: 7,
+                    owner: id,
+                    replicas: [id].into(),
+                    expected_epoch: Some(0),
+                }),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            result.result,
+            MetadataResult::PartitionAssigned { .. }
+        ));
+        retiring.shutdown().await.unwrap();
+        assert!(group.remove_node(id).await.is_err());
+        let pending = group.member_removal_linearizable().await.unwrap().unwrap();
+        assert_eq!(pending.owners, [id].into());
+        let (a, b) = tokio::join!(leader.shutdown(), other.shutdown());
+        a.unwrap();
+        b.unwrap();
+        (_dir, cfg, id, pending)
+    });
+    runtime().block_on(async {
+        let nodes = start_three(&cfg).await;
+        let leader_id = nodes[0].group().local_status().leader.unwrap();
+        let group = nodes[leader_id.get() as usize - 1].group();
+        assert_eq!(
+            group.member_removal_linearizable().await.unwrap(),
+            Some(pending)
+        );
+        assert!(
+            !group
+                .members_linearizable()
+                .await
+                .unwrap()
+                .iter()
+                .find(|m| m.id == id)
+                .unwrap()
+                .voter
+        );
+        assert!(group.remove_node(id).await.unwrap());
+        assert!(group
+            .members_linearizable()
+            .await
+            .unwrap()
+            .iter()
+            .all(|m| m.id != id));
+        for n in nodes {
+            n.shutdown().await.unwrap();
+        }
+    });
 }

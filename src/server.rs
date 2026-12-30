@@ -41,8 +41,8 @@ use crate::{
     },
     banned::{BanError, BanKind, NewBan},
     broker::{
-        AdministrativeDisconnect, Broker, ConnectionOptions, DeliveryTarget, Outbound,
-        SubscriptionOptions,
+        AdministrativeDisconnect, Broker, ClientRegistration, ConnectionOptions, DeliveryTarget,
+        KeepaliveUpdate, LiveKeepalive, Outbound, SubscriptionOptions,
     },
     config::Config,
     management,
@@ -1209,6 +1209,7 @@ struct ConnectRuntime<'a> {
     outbound: &'a mpsc::Sender<Outbound>,
     disconnect: &'a mpsc::Sender<()>,
     administrative_disconnect: &'a mpsc::Sender<AdministrativeDisconnect>,
+    keepalive_updates: &'a mpsc::Sender<KeepaliveUpdate>,
     data_activity: &'a mpsc::Sender<()>,
     activation: Option<&'a watch::Sender<Option<QuicDataContext>>>,
 }
@@ -1252,6 +1253,7 @@ where
     let (outbound_tx, mut outbound_rx) = mpsc::channel(config.mqtt.outbound_queue.max(1));
     let (disconnect_tx, mut disconnect_rx) = mpsc::channel(1);
     let (administrative_disconnect_tx, mut administrative_disconnect_rx) = mpsc::channel(1);
+    let (keepalive_tx, mut keepalive_rx) = mpsc::channel(1);
     let mut buffer = BytesMut::with_capacity(8192);
     let provider: Arc<dyn AuthenticationProvider> =
         Arc::new(StaticAuthenticationProvider::new(&config.auth));
@@ -1274,6 +1276,7 @@ where
         outbound: &outbound_tx,
         disconnect: &disconnect_tx,
         administrative_disconnect: &administrative_disconnect_tx,
+        keepalive_updates: &keepalive_tx,
         data_activity: &data_activity_tx,
         activation: activation.as_ref(),
     };
@@ -1283,19 +1286,22 @@ where
 
     let connection_result: Result<()> = async {
         loop {
-        let keepalive = state.as_ref().map_or(0, |current| current.keep_alive);
-        let timeout = if keepalive == 0 {
-            Duration::from_secs(24 * 60 * 60)
-        } else {
-            Duration::from_millis(u64::from(keepalive) * 1500)
+        let deadline = match (&state, &pending_connect) {
+            (_, Some(pending)) => Some(pending.deadline.min(last_inbound + Duration::from_secs(24 * 60 * 60))),
+            (Some(current), _) if current.keep_alive != 0 => {
+                Some(last_inbound + Duration::from_millis(u64::from(current.keep_alive) * 1500))
+            }
+            (Some(_), _) => None, // MQTT Keep Alive = 0 disables this timer entirely.
+            (None, _) => Some(last_inbound + Duration::from_secs(24 * 60 * 60)),
         };
-        let read_deadline = pending_connect
-            .as_ref()
-            .map_or(last_inbound + timeout, |pending| {
-                pending.deadline.min(last_inbound + timeout)
-            });
         tokio::select! {
-            read = tokio::time::timeout_at(read_deadline, reader.read_buf(&mut buffer)) => {
+            read = async {
+                let read = reader.read_buf(&mut buffer);
+                match deadline {
+                    Some(at) => tokio::time::timeout_at(at, read).await,
+                    None => Ok(read.await),
+                }
+            } => {
                 let bytes_read = match read {
                     Ok(result) => result.context("read MQTT socket")?,
                     Err(_) => {
@@ -1957,6 +1963,17 @@ where
                     None => break,
                 }
             }
+            Some(update) = keepalive_rx.recv(), if state.is_some() => {
+                if !update.reply.is_closed() {
+                    let current = state.as_mut().expect("state checked");
+                    let snapshot = broker.apply_client_keepalive(&current.client_id, current.token, update.interval, &config.node.id);
+                    if snapshot.is_some() {
+                        current.keep_alive = update.interval;
+                        last_inbound = tokio::time::Instant::now();
+                    }
+                    let _ = update.reply.send(snapshot);
+                }
+            }
             admin = administrative_disconnect_rx.recv(), if state.is_some() => {
                 if let Some(command) = admin {
                     let current = state.as_ref().expect("state checked");
@@ -2213,9 +2230,20 @@ async fn complete_connect<W: AsyncWriteExt + Unpin>(
             publisher_username: publisher_username.clone(),
             publisher_peerhost: runtime.peer_host,
         },
-        runtime.outbound.clone(),
-        runtime.disconnect.clone(),
-        runtime.administrative_disconnect.clone(),
+        ClientRegistration {
+            proto_ver: Some(match connect.version {
+                ProtocolVersion::V311 => 4,
+                ProtocolVersion::V5 => 5,
+            }),
+            sender: runtime.outbound.clone(),
+            disconnect: runtime.disconnect.clone(),
+            administrative_disconnect: runtime.administrative_disconnect.clone(),
+            authorization: Some(authorization.clone()),
+            keepalive: Some(LiveKeepalive {
+                interval: connect.keep_alive,
+                updates: runtime.keepalive_updates.clone(),
+            }),
+        },
     );
     let inbound_topic_aliases = Arc::new(Mutex::new(HashMap::new()));
     let data_context = QuicDataContext {

@@ -42,7 +42,7 @@ use super::{
 };
 
 pub const CLUSTER_RPC_PROTOCOL_MIN: u16 = 1;
-pub const CLUSTER_RPC_PROTOCOL_MAX: u16 = 1;
+pub const CLUSTER_RPC_PROTOCOL_MAX: u16 = 4;
 const CLUSTER_RPC_ALPN: &[u8] = b"rustmq-cluster/1";
 const HANDSHAKE_FRAME_LIMIT: usize = 64 * 1024;
 
@@ -73,6 +73,15 @@ enum RpcRequest {
     Proposal(MetadataRequest),
     /// Obtain a quorum-confirmed commit index, without appending a metadata entry.
     ReadBarrier,
+    WitnessPrefix(openraft::LogId<NodeId>),
+    ConfirmSeal {
+        partition_id: u32,
+        migration_id: u64,
+    },
+    ConfirmRemoval {
+        node_id: NodeId,
+        generation: u64,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -85,6 +94,9 @@ enum RpcResponse {
     Proposal(Result<MetadataResponse, String>),
     ProtocolError(String),
     ReadBarrier(Result<u64, String>),
+    WitnessPrefix(bool),
+    ConfirmSeal(bool),
+    ConfirmRemoval(bool),
 }
 
 #[derive(Clone)]
@@ -142,6 +154,74 @@ impl ClusterNetworkFactory {
         })
     }
 
+    pub(crate) async fn confirm_removal(
+        &self,
+        owner: NodeId,
+        node_id: NodeId,
+        generation: u64,
+    ) -> Result<()> {
+        // Followers may not yet have applied the leader's prepare. Only a matching
+        // applied intent is positive evidence. Keep all attempts under one deadline.
+        timeout(self.client.rpc_timeout, async {
+            loop {
+                match self
+                    .client
+                    .request(
+                        owner,
+                        RpcRequest::ConfirmRemoval {
+                            node_id,
+                            generation,
+                        },
+                    )
+                    .await?
+                {
+                    RpcResponse::ConfirmRemoval(true) => return Ok(()),
+                    RpcResponse::ConfirmRemoval(false) => {
+                        sleep(self.client.retry_backoff_min).await
+                    }
+                    other => bail!("unexpected revocation confirmation: {}", other.kind()),
+                }
+            }
+        })
+        .await
+        .context("timed out waiting for committed revocation")?
+    }
+    pub(crate) async fn confirm_seal(
+        &self,
+        owner: NodeId,
+        partition_id: u32,
+        migration_id: u64,
+    ) -> Result<bool> {
+        match self
+            .client
+            .request(
+                owner,
+                RpcRequest::ConfirmSeal {
+                    partition_id,
+                    migration_id,
+                },
+            )
+            .await?
+        {
+            RpcResponse::ConfirmSeal(sealed) => Ok(sealed),
+            other => bail!(
+                "source owner did not confirm migration seal: {}",
+                other.kind()
+            ),
+        }
+    }
+    pub(crate) async fn witness_prefix(
+        &self,
+        target: NodeId,
+        prefix: openraft::LogId<NodeId>,
+    ) -> bool {
+        matches!(
+            self.client
+                .request(target, RpcRequest::WitnessPrefix(prefix))
+                .await,
+            Ok(RpcResponse::WitnessPrefix(true))
+        )
+    }
     pub(crate) async fn read_barrier(&self, target: NodeId) -> Result<u64> {
         match self.client.request(target, RpcRequest::ReadBarrier).await? {
             RpcResponse::ReadBarrier(Ok(index)) => Ok(index),
@@ -281,11 +361,12 @@ impl ClusterNetwork {
     }
 }
 
+type VersionedStream = (ClientTlsStream<TcpStream>, u16);
 struct ClusterRpcClient {
     node_id: NodeId,
     peers: BTreeMap<NodeId, StaticPeer>,
     connector: TlsConnector,
-    connections: BTreeMap<NodeId, Arc<Mutex<Option<ClientTlsStream<TcpStream>>>>>,
+    connections: BTreeMap<NodeId, Arc<Mutex<Option<VersionedStream>>>>,
     connect_timeout: Duration,
     rpc_timeout: Duration,
     retry_backoff_min: Duration,
@@ -318,13 +399,29 @@ impl ClusterRpcClient {
                 let mut guard = connection.lock().await;
                 // Take the stream out until a full reply has been consumed. A cancelled
                 // barrier (or any other RPC) must not leave a half-read reply in the pool.
-                let mut stream = match guard.take() {
+                let (mut stream, version) = match guard.take() {
                     Some(stream) => stream,
                     None => self.connect(target, peer).await?,
                 };
+                if version < 4 && matches!(&request, RpcRequest::ConfirmRemoval { .. }) {
+                    *guard = Some((stream, version));
+                    return Ok(RpcResponse::ProtocolError(
+                        "confirm removal requires cluster RPC v4".into(),
+                    ));
+                }
+                if version < 3 && matches!(&request, RpcRequest::ConfirmSeal { .. }) {
+                    *guard = Some((stream, version));
+                    return Ok(RpcResponse::ProtocolError(
+                        "confirm seal requires cluster RPC v3".into(),
+                    ));
+                }
+                if version < 2 && matches!(&request, RpcRequest::WitnessPrefix(_)) {
+                    *guard = Some((stream, version));
+                    return Ok(RpcResponse::WitnessPrefix(false));
+                }
                 write_frame(&mut stream, &request, self.frame_limit).await?;
                 let response = read_frame(&mut stream, self.frame_limit).await?;
-                *guard = Some(stream);
+                *guard = Some((stream, version));
                 Ok::<_, anyhow::Error>(response)
             };
 
@@ -349,11 +446,7 @@ impl ClusterRpcClient {
             .context("cluster RPC concurrency limiter closed")
     }
 
-    async fn connect(
-        &self,
-        target: NodeId,
-        peer: StaticPeer,
-    ) -> Result<ClientTlsStream<TcpStream>> {
+    async fn connect(&self, target: NodeId, peer: StaticPeer) -> Result<VersionedStream> {
         let address = peer.address;
         let tcp = timeout(self.connect_timeout, TcpStream::connect(address))
             .await
@@ -402,7 +495,7 @@ impl ClusterRpcClient {
                 welcome.selected_version
             );
         }
-        Ok(tls)
+        Ok((tls, welcome.selected_version))
     }
 }
 
@@ -436,6 +529,13 @@ impl ClusterRpcServer {
 pub async fn spawn_cluster_rpc_server(
     config: &ClusterConfig,
     raft: MetadataRaft,
+) -> Result<ClusterRpcServer> {
+    spawn_rpc_with_witness(config, raft, None).await
+}
+pub(super) async fn spawn_rpc_with_witness(
+    config: &ClusterConfig,
+    raft: MetadataRaft,
+    group: Option<Arc<super::MetadataGroup<super::RocksStateMachine>>>,
 ) -> Result<ClusterRpcServer> {
     config.validate()?;
     let acceptor = load_tls_acceptor(config)?;
@@ -481,6 +581,7 @@ pub async fn spawn_cluster_rpc_server(
                     let acceptor = acceptor.clone();
                     let raft = raft.clone();
                     let members = members.clone();
+                    let group = group.clone();
                     connections.spawn(async move {
                         let _permit = permit;
                         if let Err(error) = serve_connection(
@@ -490,6 +591,7 @@ pub async fn spawn_cluster_rpc_server(
                             members,
                             raft,
                             frame_limit,
+                            group,
                         )
                         .await
                         {
@@ -523,6 +625,7 @@ async fn serve_connection(
     members: BTreeMap<NodeId, [u8; 32]>,
     raft: MetadataRaft,
     frame_limit: usize,
+    group: Option<Arc<super::MetadataGroup<super::RocksStateMachine>>>,
 ) -> Result<()> {
     stream
         .set_nodelay(true)
@@ -572,14 +675,27 @@ async fn serve_connection(
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(error) => return Err(error).context("read cluster RPC request"),
         };
-        let response = dispatch_request(&raft, request).await;
+        let response =
+            if selected_version < 4 && matches!(&request, RpcRequest::ConfirmRemoval { .. }) {
+                RpcResponse::ProtocolError("confirm removal requires cluster RPC v4".into())
+            } else if selected_version < 3 && matches!(&request, RpcRequest::ConfirmSeal { .. }) {
+                RpcResponse::ProtocolError("confirm seal requires cluster RPC v3".into())
+            } else if selected_version < 2 && matches!(&request, RpcRequest::WitnessPrefix(_)) {
+                RpcResponse::ProtocolError("witness requires cluster RPC v2".into())
+            } else {
+                dispatch_request(&raft, group.as_deref(), request).await
+            };
         write_frame(&mut tls, &response, frame_limit)
             .await
             .context("write cluster RPC response")?;
     }
 }
 
-async fn dispatch_request(raft: &MetadataRaft, request: RpcRequest) -> RpcResponse {
+async fn dispatch_request(
+    raft: &MetadataRaft,
+    group: Option<&super::MetadataGroup<super::RocksStateMachine>>,
+    request: RpcRequest,
+) -> RpcResponse {
     match request {
         RpcRequest::AppendEntries(request) => {
             RpcResponse::AppendEntries(raft.append_entries(request).await)
@@ -588,18 +704,76 @@ async fn dispatch_request(raft: &MetadataRaft, request: RpcRequest) -> RpcRespon
             RpcResponse::InstallSnapshot(raft.install_snapshot(request).await)
         }
         RpcRequest::Vote(request) => RpcResponse::Vote(raft.vote(request).await),
+        RpcRequest::WitnessPrefix(prefix) => {
+            let confirmed = match group {
+                Some(group) => confirm_prefix(raft, group.state_machine(), prefix).await,
+                _ => false,
+            };
+            RpcResponse::WitnessPrefix(confirmed)
+        }
         RpcRequest::ReadBarrier => {
             RpcResponse::ReadBarrier(quorum_index(raft).await.map_err(|e| e.to_string()))
         }
-        RpcRequest::Proposal(request) => RpcResponse::Proposal(
-            raft.client_write(request.into_proposal())
+        RpcRequest::ConfirmSeal {
+            partition_id,
+            migration_id,
+        } => RpcResponse::ConfirmSeal(match group {
+            Some(g) => g
+                .confirms_seal(partition_id, migration_id)
                 .await
-                .map(|response| response.data)
-                .map_err(|error| error.to_string()),
-        ),
+                .unwrap_or(false),
+            None => false,
+        }),
+        RpcRequest::ConfirmRemoval {
+            node_id,
+            generation,
+        } => RpcResponse::ConfirmRemoval(match group {
+            Some(g) => g
+                .confirms_removal(node_id, generation)
+                .await
+                .unwrap_or(false),
+            None => false,
+        }),
+        RpcRequest::Proposal(request)
+            if matches!(
+                request.command,
+                super::MetadataCommand::V5BeginRemoval { .. }
+            ) =>
+        {
+            RpcResponse::Proposal(Err("member revocation requires remove_node".into()))
+        }
+        RpcRequest::Proposal(request) => RpcResponse::Proposal(match group {
+            Some(g) => g.write(request).await.map_err(|e| e.to_string()),
+            // Metadata-only servers have no source proof provider. Normalization
+            // removes caller-supplied proofs; a fresh cutover will fail closed.
+            None => raft
+                .client_write(request.into_proposal())
+                .await
+                .map(|r| r.data)
+                .map_err(|e| e.to_string()),
+        }),
     }
 }
 
+pub(crate) async fn confirm_prefix(
+    raft: &MetadataRaft,
+    state: &super::RocksStateMachine,
+    prefix: openraft::LogId<NodeId>,
+) -> bool {
+    if !matches!(state.witness_prefix(prefix).await, Ok(true)) {
+        return false;
+    }
+    // Sample the core *after* storage. A newer leader can replace a conflicting
+    // log suffix during snapshot installation, but cannot restore an older vote.
+    raft.with_raft_state(move |s| {
+        let vote = *s.vote_ref();
+        s.committed == Some(prefix)
+            && vote.is_committed()
+            && openraft::CommittedLeaderId::from(vote) == prefix.leader_id
+    })
+    .await
+    .unwrap_or(false)
+}
 pub(crate) async fn quorum_index(raft: &MetadataRaft) -> Result<u64> {
     let (read, _) = raft.get_read_log_id().await?;
     Ok(read
@@ -890,6 +1064,9 @@ impl RpcResponse {
             Self::InstallSnapshot(_) => "install_snapshot",
             Self::Vote(_) => "vote",
             Self::Proposal(_) => "proposal",
+            Self::ConfirmRemoval(_) => "confirm_removal",
+            Self::ConfirmSeal(_) => "confirm_seal",
+            Self::WitnessPrefix(_) => "witness_prefix",
             Self::ReadBarrier(_) => "read_barrier",
             Self::ProtocolError(_) => "protocol_error",
         }
@@ -903,7 +1080,10 @@ mod tests {
     #[test]
     fn protocol_negotiation_selects_the_highest_common_version() {
         assert_eq!(negotiate_version(1, 1).expect("compatible version"), 1);
-        assert!(negotiate_version(2, 3).is_err());
+        assert_eq!(negotiate_version(1, 2).unwrap(), 2);
+        assert_eq!(negotiate_version(1, 3).unwrap(), 3);
+        assert_eq!(negotiate_version(1, 4).unwrap(), 4);
+        assert!(negotiate_version(5, 6).is_err());
         assert!(negotiate_version(2, 1).is_err());
     }
 

@@ -13,8 +13,8 @@ use tokio::time::{sleep, Instant};
 use crate::config::ClusterConfig;
 
 use super::{
-    open_rocks_storage, spawn_cluster_rpc_server, ClusterMember, ClusterNetworkFactory,
-    ClusterRpcServer, MetadataGroup, MetadataNode, NodeId, RocksStateMachine,
+    network::spawn_rpc_with_witness, open_rocks_storage, ClusterMember, ClusterNetworkFactory,
+    ClusterRpcServer, MetadataGroup, MetadataNode, MetadataStateReader, NodeId, RocksStateMachine,
 };
 
 use super::{
@@ -28,6 +28,7 @@ pub struct ClusterRuntime {
     server: ClusterRpcServer,
     data: Option<DataTransport>,
     authority_rounds: Arc<AtomicU64>,
+    witness_rounds: Arc<AtomicU64>,
     config: ClusterConfig,
     network: ClusterNetworkFactory,
     state: Arc<RocksStateMachine>,
@@ -63,15 +64,17 @@ impl ClusterRuntime {
                 Arc::clone(&state_machine),
             )
             .await
-            .context("start metadata Raft group")?,
+            .context("start metadata Raft group")?
+            .with_cutover_network(network.clone()),
         );
-        let server = match spawn_cluster_rpc_server(config, group.raft().clone()).await {
-            Ok(server) => server,
-            Err(error) => {
-                let _ = group.shutdown().await;
-                return Err(error).context("start authenticated cluster RPC listener");
-            }
-        };
+        let server =
+            match spawn_rpc_with_witness(config, group.raft().clone(), Some(group.clone())).await {
+                Ok(server) => server,
+                Err(error) => {
+                    let _ = group.shutdown().await;
+                    return Err(error).context("start authenticated cluster RPC listener");
+                }
+            };
 
         if let Err(error) = prepare_cluster(config, &group).await {
             let server_result = server.shutdown().await;
@@ -90,6 +93,7 @@ impl ClusterRuntime {
             server,
             data: None,
             authority_rounds: Arc::default(),
+            witness_rounds: Arc::default(),
             config: config.clone(),
             network,
             state: state_machine,
@@ -112,6 +116,8 @@ impl ClusterRuntime {
                 self.config.max_inflight_rpcs,
                 Duration::from_millis(self.config.rpc_timeout_ms),
                 self.authority_rounds.clone(),
+                self.witness_rounds.clone(),
+                self.state.clone(),
             ),
             state: self.state.clone(),
             broker,
@@ -137,6 +143,10 @@ impl ClusterRuntime {
         self.authority_rounds.load(Ordering::Relaxed)
     }
 
+    /// Cohorts confirmed directly by the assigned replicas without a leader read.
+    pub fn forward_witness_rounds(&self) -> u64 {
+        self.witness_rounds.load(Ordering::Relaxed)
+    }
     pub fn data_addr(&self) -> Option<std::net::SocketAddr> {
         self.data.as_ref().map(DataTransport::local_addr)
     }
@@ -207,6 +217,10 @@ async fn reconcile_static_members(
         .await
         .context("read committed cluster membership before static reconciliation")?;
     validate_committed_members(config, &current)?;
+    // Do not promote a previously demoted voter while resuming its removal.
+    if group.member_removal_linearizable().await?.is_some() {
+        return Ok(());
+    }
 
     let expected = config.initial_metadata_members();
     let current_ids = current
@@ -244,9 +258,14 @@ async fn wait_for_static_membership(
                 status.error
             );
         }
-        if validate_committed_members(config, &status.membership.members)?
-            && status.membership.members.iter().all(|member| member.voter)
-        {
+        let complete = validate_committed_members(config, &status.membership.members)?;
+        let resuming = group.state_machine().member_removal().await?.is_some()
+            && status
+                .membership
+                .members
+                .iter()
+                .any(|member| member.id == status.node_id);
+        if resuming || (complete && status.membership.members.iter().all(|member| member.voter)) {
             return Ok(());
         }
         if Instant::now() >= deadline {

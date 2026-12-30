@@ -1,7 +1,22 @@
-/data1/qiang.wang4/emqx 目录是 v5.8.9 版本的 emqx，参考其代码和功能实现，改写为 rust 代码。注意要选择合适的 rust 框架，以求更好的性能和分布式能力。改写代
-码放到 /data1/qiang.wang4/rustmq
+/home/qiangwang4/emqx 目录是 v5.8.9 版本的 emqx，参考其代码和功能实现，改写为 rust 代码。注意要选择合适的 rust 框架，以求更好的性能和分布式能力。改写代
+码放到 /home/qiangwang4/rustmq
 
 已完成：
+- 管理 API 消息正文诊断：排队和在途列表支持管理员显式请求 `payload=plain`（UTF-8）或 `payload=base64`（任意字节）；`max_payload_bytes` 限制每页编码后的正文总量，最多 1 MiB，超限整页返回 `413`。viewer 仍仅可查元数据。
+- 管理 API 排队与在途消息诊断：`GET /api/v5/clients/{clientid}/mqueue_messages` 按 FIFO 查看排队项；`inflight_messages` 提供出站包 ID、等待的 QoS 确认及投递目标。两者只读本地会话，支持 `page`/`limit`，默认不返回正文，不支持 EMQX 游标。已验证 QoS 确认推进、持久会话恢复与 QUIC 数据流清理。
+- 客户端会话生命周期：列表和详情提供 `created_at`、`connected_at`、`disconnected_at`。同进程续用保留创建时间，重连清除断开时间；这三个字段不写入 redb。
+- 客户端列表时间范围：`gte_created_at`、`lte_created_at`、`gte_connected_at`、`lte_connected_at` 接受 RFC3339 或 Unix 毫秒，包含上下界，先筛选再分页。
+- 客户端列表多值精确查询：可重复 `clientid`、`username`，同键取并集，不同键取交集。两者合计最多 256 项，原始查询串最多 16 KiB。
+- 管理 API 客户端 `ip_address`：列表和详情显示最近一次连接的对端 IP，支持 IPv4/IPv6 精确筛选和字段选择；离线会话在本进程内保留该值，无已知地址或磁盘恢复后为 `null`。
+- 管理 API 客户端 `proto_ver`：列表和详情显示最近一次 CONNECT 的协议级别（MQTT 3.1.1 为 `4`，5.0 为 `5`），支持精确筛选和字段选择；磁盘恢复后为 `null`，直到再次连接。
+- 管理 API 客户端 `clean_start`：列表和详情显示最近一次 CONNECT 的值，支持 `fields=clean_start` 和布尔筛选；同进程离线会话保留该值，从磁盘恢复后为 `null`，直到再次连接。
+- 管理 API 在线保活调整：`PUT /api/v5/clients/{clientid}/keepalive` 接受 `0..65535` 秒，仅更新本地当前 MQTT 连接。连接应用新间隔后返回客户端快照；非零值重新起算 1.5 倍空闲时限，`0` 禁用 MQTT 保活检查。重连采用新 CONNECT 的值，不持久化覆盖。
+- 管理 API 客户端授权缓存：`GET/DELETE /api/v5/clients/{clientid}/authorization/cache` 查询或清空本地在线连接使用的 ACL 决策缓存。返回动作、主题、判定及写入时间；QUIC 控制流与数据流共享，重连不继承，清空不修改授权规则和已有订阅。
+- 管理 API 批量订阅：`POST /api/v5/clients/{clientid}/subscribe/bulk` 支持至多 256 项，整批预校验，仅修改本地在线连接的 Control 订阅。按请求顺序返回结果，重复过滤器以后项选项为准；按每项 `rh` 投递 retained，订阅变更合并为一次 Session 保存。
+- 管理 API 批量退订：`POST /api/v5/clients/{clientid}/unsubscribe/bulk` 支持每批至多 256 个过滤器，整批预校验，仅操作本地当前在线连接的 Control 订阅；重复/缺失项幂等，有变更仅保存一次 Session。
+- 管理 API 客户端出站容量与淘汰统计：列表、详情和 `fields` 提供 `inflight_max`、`mqueue_max`、`mqueue_dropped`；淘汰仅统计该会话 FIFO 满时被挤出的消息，同进程续用会话保留，重启归零。
+- 管理 API 客户端列表字段选择：`GET /api/v5/clients?fields=clientid,connected` 仅返回指定的本地快照字段，未指定或 `fields=all` 保持原响应；不改变筛选、排序或分页。
+- 管理 API 本地主题路由查询：`GET /api/v5/topics` 支持稳定分页和 topic/node 精确过滤；详情按完整订阅过滤器查找，保留共享组名称。同节点多个订阅只计一条路由，不汇总远端节点。
 - MQTT 5 Topic Alias 双向完整语义和 Subscription Identifier 完整语义
 - MQTT TLS listener（服务端证书、与普通 TCP listener 并存）
 - MQTT mTLS（可选客户端证书强制校验、受信 CA 配置）
@@ -53,6 +68,12 @@
       - [x] 显式转发不追加元数据日志；owner 对已到达的一批请求共用一次新的 quorum 读和本地 apply 等待，晚到请求不能复用。每条投递/重放仍在锁内验证成员、owner、epoch。已验证 leader/follower 两种 owner 各收 12 条并发 QoS 0 时校验轮数均少于 12，丢失 quorum 后不返回成功。
       - [x] 本地出站 QoS 1/2 只为可恢复的 Control inflight、队列和阶段变化保存 Session；重复 PUBREC 仍回 PUBREL，不重复写盘。保留跨流淘汰 Control 队列项、retained 和零过期 Session 的 Will 恢复语义。
       - [ ] 去掉每批对全局元数据多数派的依赖：实现能在 cutover、移除成员、隔离及重启后拒绝旧 owner 的分区级写入校验。不能用本地 TTL 缓存代替；业务状态的分区复制见阶段 3。
+        - [x] 已提交 membership 移除 owner 后，同 NodeId 再加入时原子递增其分区 epoch，废弃依赖旧 epoch 的 Prepare/CatchUp；单纯升降 voter 不递增。此变更影响状态机 apply 语义，所有节点升级完成前不要重新加入已移除的 owner。
+        - [x] cutover 校验目标成员连续性：Prepare 之后任何目标副本被移除，即使同 NodeId 重新加入也必须中止并重新 Prepare/CatchUp。撤销随 RocksDB 和快照恢复。新版 leader 提交 V3 分区命令，升级期间暂停分区提案直到所有节点升级；旧 V2 日志按原语义重放，未切换的旧迁移需重新准备。
+        - [x] 单分区批次可直接由已分配的投票副本见证同一已应用日志前缀，不经 leader ReadBarrier。见证须同时覆盖稳定 voter 集和副本集的多数；校验持久日志后缀、清理水位和当前投票，迟到请求不可复用。已验证三节点中两个 follower 确认转发、双节点失去多数后拒绝重放。
+        - [x] 切换前持久撤销旧 owner：CatchUp 后显式提交 `Sealing`，旧 owner 应用后拒绝新投递与重放，切换前允许中止。leader 只有在原 owner 确认同一迁移已封写后才提交 V4 Cutover；远端确认需要控制 RPC v3。源节点离线或尚未应用时可用原请求 ID 重试。升级完所有节点再发起迁移。
+        - [x] 成员移除前持久撤销写权限：`remove_node` 先提交 V5 撤销记录，冻结现有分区 owner 名单。各 owner 应用后拒绝该成员发送、接收的新写入和重放；全部通过控制 RPC v4 或本地确认同一代次后才降级和移除。离线 owner 阻止完成，重试及重启沿用记录，单纯降级不解除撤销。
+        - [ ] 小副本集仍不能独立于元数据多数派授权；下一步是在有 cutover/成员移除互锁的前提下接入不依赖 voter 交集的分区确认。联合成员配置、混合分区批次或见证不足仍回退到 leader quorum 读。
   - [ ] 阶段 3：业务状态复制
     - [ ] 复制 durable Session、Control Subscription、retained、pending/active Will 和离线队列
     - [ ] 复制出站 QoS 1/2 inflight phase、packet id、重试状态和 reconnect replay 边界

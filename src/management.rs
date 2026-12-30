@@ -1,4 +1,10 @@
+mod client_exact_query;
+mod client_messages;
+mod topics;
+
 use std::{
+    collections::BTreeSet,
+    net::IpAddr,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -32,6 +38,7 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
+    authorization::AuthorizationCacheEntry,
     banned::{normalize_who, BanError, BanKind, BanView, NewBan},
     broker::{
         Broker, ClientSnapshot, MetricsSnapshot, PublishOutcome, RetainedSnapshot, StatsSnapshot,
@@ -51,6 +58,7 @@ const AUTH_REALM: &str = "Basic Realm=\"emqx-dashboard\"";
 const MAX_CREDENTIAL_BYTES: usize = 2049;
 const BEARER_TOKEN_BYTES: usize = 32;
 const MAX_BEARER_TOKEN_TEXT_BYTES: usize = 128;
+const MAX_SUBSCRIPTION_BATCH: usize = 256;
 const MAX_RETAINED_DETAIL_BYTES: usize = 1024 * 1024;
 const SNAPSHOT_CONCURRENCY: usize = 4;
 const SNAPSHOT_WAIT: Duration = Duration::from_secs(1);
@@ -388,6 +396,22 @@ pub fn router(state: ApiState, enabled: bool) -> Router {
         )
         .route("/api/v5/clients/kickout/bulk", post(bulk_kickout))
         .route(
+            "/api/v5/clients/{clientid}/mqueue_messages",
+            client_messages::route(crate::broker::message_snapshot::MessageList::Queued),
+        )
+        .route(
+            "/api/v5/clients/{clientid}/inflight_messages",
+            client_messages::route(crate::broker::message_snapshot::MessageList::Inflight),
+        )
+        .route(
+            "/api/v5/clients/{clientid}/keepalive",
+            axum::routing::put(set_client_keepalive),
+        )
+        .route(
+            "/api/v5/clients/{clientid}/authorization/cache",
+            get(client_authz_cache).delete(clear_client_authz_cache),
+        )
+        .route(
             "/api/v5/clients/{clientid}/subscriptions",
             get(client_subscriptions),
         )
@@ -396,9 +420,19 @@ pub fn router(state: ApiState, enabled: bool) -> Router {
             post(client_subscribe),
         )
         .route(
+            "/api/v5/clients/{clientid}/subscribe/bulk",
+            post(client_subscribe_bulk),
+        )
+        .route(
             "/api/v5/clients/{clientid}/unsubscribe",
             post(client_unsubscribe),
         )
+        .route(
+            "/api/v5/clients/{clientid}/unsubscribe/bulk",
+            post(client_unsubscribe_bulk),
+        )
+        .route("/api/v5/topics", get(topics::list))
+        .route("/api/v5/topics/{*topic}", get(topics::detail))
         .route("/api/v5/subscriptions", get(list_subscriptions))
         .route("/api/v5/publish", post(publish))
         .route("/api/v5/publish/bulk", post(publish_bulk))
@@ -1382,21 +1416,87 @@ async fn snapshot_permit(state: &ApiState) -> Result<OwnedSemaphorePermit, ApiEr
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClientQuery {
+    gte_created_at: Option<String>,
+    lte_created_at: Option<String>,
+    gte_connected_at: Option<String>,
+    lte_connected_at: Option<String>,
+    ip_address: Option<IpAddr>,
+    proto_ver: Option<u8>,
+    clean_start: Option<bool>,
     page: Option<usize>,
     limit: Option<usize>,
-    clientid: Option<String>,
-    username: Option<String>,
+    fields: Option<String>,
     like_clientid: Option<String>,
     like_username: Option<String>,
     conn_state: Option<String>,
     node: Option<String>,
 }
 
+/// Only public snapshot fields may be selected, even when no clients match.
+fn requested_client_fields(fields: Option<&str>) -> Result<Option<BTreeSet<&str>>, ApiError> {
+    let Some(csv) = fields.filter(|value| *value != "all") else {
+        return Ok(None);
+    };
+    let mut selected = BTreeSet::new();
+    for field in csv.split(',').filter(|name| !name.is_empty()) {
+        match field {
+            "created_at" | "connected_at" | "disconnected_at" | "ip_address" | "proto_ver" | "clean_start" | "clientid" | "username" | "node" | "connected" | "online" | "keepalive" | "last_alive_epoch_ms"
+            | "expiry_interval" | "subscriptions_cnt" | "inflight_cnt" | "inflight_max" | "mqueue_len" | "mqueue_max" | "mqueue_dropped"
+            | "receive_maximum" | "durable" => { selected.insert(field); }
+            _ => return Err(ApiError::new(StatusCode::BAD_REQUEST, "INVALID_PARAMETER", "Unsupported client field; use all alone or a comma-separated list of snapshot fields")),
+        }
+    }
+    Ok(Some(selected))
+}
+
+/// Compare at nanosecond precision so RFC3339 bounds need not be rounded.
+struct ClientTimeRange {
+    lower: Option<i128>,
+    upper: Option<i128>,
+}
+impl ClientTimeRange {
+    fn parse(lower: Option<&str>, upper: Option<&str>) -> Result<Self, ApiError> {
+        fn boundary(value: &str) -> Result<i128, ApiError> {
+            if let Ok(ms) = value.parse::<i64>() {
+                return Ok(i128::from(ms) * 1_000_000);
+            }
+            OffsetDateTime::parse(value, &Rfc3339)
+                .map(|time| time.unix_timestamp_nanos())
+                .map_err(|_| {
+                    ApiError::bad_request("Expected epoch milliseconds or an RFC3339 timestamp")
+                })
+        }
+        let lower = lower.map(boundary).transpose()?;
+        let upper = upper.map(boundary).transpose()?;
+        if lower.zip(upper).is_some_and(|(lo, hi)| lo > hi) {
+            return Err(ApiError::bad_request(
+                "Lower time bound exceeds upper bound",
+            ));
+        }
+        Ok(Self { lower, upper })
+    }
+    fn matches(&self, ms: Option<u64>) -> bool {
+        let Some(ms) = ms else {
+            return self.lower.is_none() && self.upper.is_none();
+        };
+        let ns = i128::from(ms) * 1_000_000;
+        self.lower.is_none_or(|lo| ns >= lo) && self.upper.is_none_or(|hi| ns <= hi)
+    }
+}
 async fn list_clients(
     State(state): State<ApiState>,
-    query: Result<Query<ClientQuery>, QueryRejection>,
-) -> Result<Json<Page<ClientSnapshot>>, ApiError> {
-    let Query(query) = query_params(query)?;
+    uri: axum::http::Uri,
+) -> Result<Response, ApiError> {
+    let (query, exact) = client_exact_query::parse(&uri)?;
+    let created = ClientTimeRange::parse(
+        query.gte_created_at.as_deref(),
+        query.lte_created_at.as_deref(),
+    )?;
+    let connected = ClientTimeRange::parse(
+        query.gte_connected_at.as_deref(),
+        query.lte_connected_at.as_deref(),
+    )?;
+    let fields = requested_client_fields(query.fields.as_deref())?;
     if query
         .node
         .as_deref()
@@ -1422,18 +1522,16 @@ async fn list_clients(
     let _permit = snapshot_permit(&state).await?;
     let clients = state
         .broker
-        .clients_snapshot_bounded(
+        .clients_snapshot_filtered(
             &state.node_id,
             state.max_page_limit,
-            |clientid, username, online| {
-                query
-                    .clientid
-                    .as_ref()
-                    .is_none_or(|value| clientid == value)
-                    && query
-                        .username
-                        .as_ref()
-                        .is_none_or(|value| username.is_some_and(|username| username == value))
+            query.clean_start,
+            query.proto_ver,
+            query.ip_address,
+            |clientid, username, online, created_at, connected_at| {
+                created.matches(created_at)
+                    && connected.matches(connected_at)
+                    && exact.matches(clientid, username)
                     && query
                         .like_clientid
                         .as_ref()
@@ -1447,7 +1545,26 @@ async fn list_clients(
         .map_err(|_| {
             ApiError::resource_limit("client snapshot exceeds management max_page_limit")
         })?;
-    Ok(Json(paginate(clients, pagination)))
+    let page = paginate(clients, pagination);
+    let Some(fields) = fields else {
+        return Ok(Json(page).into_response());
+    };
+    let data: Vec<_> = page
+        .data
+        .into_iter()
+        .map(|client| {
+            let mut row = json!(client);
+            if let Value::Object(map) = &mut row {
+                map.retain(|name, _| fields.contains(name.as_str()));
+            }
+            row
+        })
+        .collect();
+    Ok(Json(Page {
+        data,
+        meta: page.meta,
+    })
+    .into_response())
 }
 
 async fn get_client(
@@ -1493,6 +1610,54 @@ async fn bulk_kickout(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeepaliveRequest {
+    interval: u16,
+}
+async fn set_client_keepalive(
+    State(state): State<ApiState>,
+    Path(clientid): Path<String>,
+    body: Result<Json<KeepaliveRequest>, JsonRejection>,
+) -> Result<Json<ClientSnapshot>, ApiError> {
+    let Json(request) = json_body(body)?;
+    state
+        .broker
+        .set_client_keepalive(&clientid, request.interval)
+        .await
+        .map_err(|error| ApiError::resource_limit(error.to_string()))?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("CLIENTID_NOT_FOUND", "Client ID not found"))
+}
+
+async fn client_authz_cache(
+    State(state): State<ApiState>,
+    Path(clientid): Path<String>,
+) -> Result<Json<Vec<AuthorizationCacheEntry>>, ApiError> {
+    let _permit = snapshot_permit(&state).await?;
+    state
+        .broker
+        .client_authz_cache(&clientid, state.max_page_limit)
+        .map_err(|_| {
+            ApiError::resource_limit("authorization cache exceeds management max_page_limit")
+        })?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("CLIENTID_NOT_FOUND", "Client ID not found"))
+}
+
+async fn clear_client_authz_cache(
+    State(state): State<ApiState>,
+    Path(clientid): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    if state.broker.clear_client_authz_cache(&clientid) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found(
+            "CLIENTID_NOT_FOUND",
+            "Client ID not found",
+        ))
+    }
+}
 async fn client_subscriptions(
     State(state): State<ApiState>,
     Path(clientid): Path<String>,
@@ -1510,34 +1675,49 @@ struct SubscribeRequest {
     topic: String,
     #[serde(default)]
     qos: u8,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "subscription_flag")]
     nl: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "subscription_flag")]
     rap: bool,
     #[serde(default)]
     rh: u8,
 }
 
+// EMQX uses 0/1; existing RustMQ requests use JSON booleans.
+fn subscription_flag<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Flag {
+        Bool(bool),
+        Number(u8),
+    }
+    match Flag::deserialize(deserializer)? {
+        Flag::Bool(value) => Ok(value),
+        Flag::Number(0) => Ok(false),
+        Flag::Number(1) => Ok(true),
+        Flag::Number(_) => Err(serde::de::Error::custom("expected a boolean or 0/1")),
+    }
+}
+impl SubscribeRequest {
+    fn options(&self) -> SubscriptionOptions {
+        SubscriptionOptions {
+            qos: self.qos,
+            no_local: self.nl,
+            retain_as_published: self.rap,
+            retain_handling: self.rh,
+            subscription_identifier: None,
+        }
+    }
+}
 async fn client_subscribe(
     State(state): State<ApiState>,
     Path(clientid): Path<String>,
     body: Result<Json<SubscribeRequest>, JsonRejection>,
 ) -> Result<Json<SubscriptionSnapshot>, ApiError> {
     let Json(request) = json_body(body)?;
-    parse_filter(&request.topic).map_err(|error| ApiError::bad_request(error.to_string()))?;
     state
         .broker
-        .admin_subscribe(
-            &clientid,
-            &request.topic,
-            SubscriptionOptions {
-                qos: request.qos,
-                no_local: request.nl,
-                retain_as_published: request.rap,
-                retain_handling: request.rh,
-                subscription_identifier: None,
-            },
-        )
+        .admin_subscribe(&clientid, &request.topic, request.options())
         .map(Json)
         .map_err(|error| {
             if error.to_string().contains("unknown online session") {
@@ -1548,6 +1728,36 @@ async fn client_subscribe(
         })
 }
 
+async fn client_subscribe_bulk(
+    State(state): State<ApiState>,
+    Path(clientid): Path<String>,
+    body: Result<Json<Vec<SubscribeRequest>>, JsonRejection>,
+) -> Result<Json<Vec<Value>>, ApiError> {
+    let Json(items) = json_body(body)?;
+    if items.len() > MAX_SUBSCRIPTION_BATCH {
+        return Err(ApiError::bad_request(
+            "at most 256 topics per subscribe batch",
+        ));
+    }
+    let rows = state
+        .broker
+        .admin_subscribe_batch(
+            &clientid,
+            items.iter().map(|r| (r.topic.as_str(), r.options())),
+        )
+        .map_err(|error| ApiError::bad_request(error.to_string()))?
+        .ok_or_else(|| ApiError::not_found("CLIENTID_NOT_FOUND", "Client ID not found"))?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|s| {
+                json!({
+                    "clientid": s.clientid, "node": state.node_id.as_ref(), "topic": s.topic,
+                    "qos": s.qos, "nl": u8::from(s.nl), "rap": u8::from(s.rap), "rh": s.rh,
+                })
+            })
+            .collect(),
+    ))
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UnsubscribeRequest {
@@ -1566,12 +1776,31 @@ async fn client_unsubscribe(
             "NOT_FOUND",
             "Subscription doesn't exist",
         )),
-        Err(error) if error.to_string().contains("unknown session") => Err(ApiError::not_found(
-            "CLIENTID_NOT_FOUND",
-            "Client ID not found",
-        )),
+        Err(error) if error.to_string().contains("unknown online session") => Err(
+            ApiError::not_found("CLIENTID_NOT_FOUND", "Client ID not found"),
+        ),
         Err(error) => Err(ApiError::bad_request(error.to_string())),
     }
+}
+
+async fn client_unsubscribe_bulk(
+    State(state): State<ApiState>,
+    Path(clientid): Path<String>,
+    body: Result<Json<Vec<UnsubscribeRequest>>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let Json(items) = json_body(body)?;
+    // Bound synchronous mutation work independently of the HTTP byte limit.
+    if items.len() > MAX_SUBSCRIPTION_BATCH {
+        return Err(ApiError::bad_request(
+            "at most 256 topics per unsubscribe batch",
+        ));
+    }
+    state
+        .broker
+        .admin_unsubscribe_batch(&clientid, items.iter().map(|item| item.topic.as_str()))
+        .map_err(|error| ApiError::bad_request(error.to_string()))?
+        .ok_or_else(|| ApiError::not_found("CLIENTID_NOT_FOUND", "Client ID not found"))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Default, Deserialize)]

@@ -191,7 +191,7 @@ impl OwnerHandler {
         };
         // Only requests admitted before this proof began may share its index.
         // Membership, assignment and epoch are still checked separately for each dispatch.
-        let index = self.authority.applied_index().await?;
+        let index = self.authority.applied_index(request.partition_id).await?;
         // Hash the content outside the state-machine guard. Even a replay hit must pass the
         // authoritative fence, which stays held through lookup, dispatch, and recording.
         let identity = replay::Identity::new(source, &request)?;

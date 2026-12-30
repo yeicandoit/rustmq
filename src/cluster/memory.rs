@@ -25,7 +25,10 @@ use tokio::sync::{Mutex, RwLock};
 
 use super::{
     metadata::MetadataStateReader,
-    partition::{apply_partition_command, validate_partition_write},
+    partition::{
+        apply_cutover, apply_partition_command, apply_partition_membership, removal,
+        validate_partition_write, CutoverAuthority,
+    },
     types::{
         MetadataCommand, MetadataCommandV1, MetadataNode, MetadataRaftConfig, MetadataRequest,
         MetadataResponse, MetadataResult, MetadataValue, NodeId, PartitionAssignment,
@@ -159,15 +162,21 @@ struct MetadataState {
     responses: BTreeMap<String, MetadataResponse>,
     #[serde(default)]
     partition_migrations: BTreeMap<u32, super::PartitionMigration>,
+    #[serde(default)]
+    member_removal: Option<super::types::MemberRemoval>,
 }
 
 impl MetadataState {
     fn apply(&mut self, request: MetadataRequest) -> MetadataResponse {
-        if let Some(response) = self.responses.get(&request.request_id) {
-            return response.clone();
+        // Internal commands are idempotent against replicated intent, never client receipts.
+        let internal = matches!(request.command, MetadataCommand::V5BeginRemoval { .. });
+        if !internal {
+            if let Some(response) = self.responses.get(&request.request_id) {
+                return response.clone();
+            }
         }
 
-        let response = if request.request_id.is_empty() {
+        let response = if !internal && request.request_id.is_empty() {
             MetadataResponse {
                 request_id: request.request_id.clone(),
                 result: MetadataResult::Rejected {
@@ -175,20 +184,45 @@ impl MetadataState {
                 },
             }
         } else {
+            let guarded = matches!(request.command, MetadataCommand::V3(_));
             let result = match request.command {
+                MetadataCommand::V5BeginRemoval {
+                    node_id,
+                    expected_membership,
+                } => removal::begin(
+                    &mut self.member_removal,
+                    &mut self.revision,
+                    &self.partition_assignments,
+                    &self.last_membership,
+                    node_id,
+                    expected_membership,
+                ),
                 MetadataCommand::V1(command) => self.apply_v1(command),
-                MetadataCommand::V2(command) => {
-                    let committed_nodes = self
-                        .last_membership
-                        .nodes()
-                        .map(|(id, _)| *id)
-                        .collect::<BTreeSet<_>>();
+                MetadataCommand::V4Cutover {
+                    partition_id,
+                    migration_id,
+                    sealed_source,
+                } => apply_cutover(
+                    &mut self.partition_assignments,
+                    &mut self.partition_migrations,
+                    &mut self.revision,
+                    &removal::placement_nodes(&self.last_membership, self.member_removal.as_ref()),
+                    partition_id,
+                    migration_id,
+                    CutoverAuthority::Sealed(sealed_source),
+                ),
+                MetadataCommand::V2(command) | MetadataCommand::V3(command) => {
+                    let placement_nodes = removal::placement_nodes(
+                        &self.last_membership,
+                        self.member_removal.as_ref(),
+                    );
                     apply_partition_command(
                         &mut self.partition_assignments,
                         &mut self.partition_migrations,
                         &mut self.revision,
-                        &committed_nodes,
+                        &placement_nodes,
                         command,
+                        guarded,
                     )
                 }
             };
@@ -198,7 +232,7 @@ impl MetadataState {
             }
         };
 
-        if !request.request_id.is_empty() {
+        if !internal && !request.request_id.is_empty() {
             self.responses.insert(request.request_id, response.clone());
         }
         response
@@ -327,6 +361,12 @@ impl MetadataStateReader for MemoryStateMachine {
         })
     }
 
+    fn member_removal(
+        &self,
+    ) -> super::metadata::MetadataStateFuture<'_, Option<super::types::MemberRemoval>> {
+        Box::pin(async move { Ok(self.state.read().await.member_removal.clone()) })
+    }
+
     fn partition_migration(
         &self,
         partition_id: u32,
@@ -364,7 +404,9 @@ impl MetadataStateReader for MemoryStateMachine {
                 .collect::<BTreeSet<_>>();
             Ok(validate_partition_write(
                 &state.partition_assignments,
+                &state.partition_migrations,
                 &committed_nodes,
+                state.member_removal.as_ref(),
                 fence,
             ))
         })
@@ -428,7 +470,6 @@ impl RaftStateMachine<MetadataRaftConfig> for Arc<MemoryStateMachine> {
         let mut responses = Vec::new();
         let mut state = self.state.write().await;
         for entry in entries {
-            state.last_applied = Some(entry.log_id);
             let response = match entry.payload {
                 EntryPayload::Blank => MetadataResponse {
                     request_id: String::new(),
@@ -438,6 +479,16 @@ impl RaftStateMachine<MetadataRaftConfig> for Arc<MemoryStateMachine> {
                 },
                 EntryPayload::Normal(request) => state.apply(request),
                 EntryPayload::Membership(membership) => {
+                    let state = &mut *state;
+                    apply_partition_membership(
+                        &mut state.partition_assignments,
+                        &mut state.partition_migrations,
+                        &mut state.revision,
+                        &state.last_membership,
+                        &membership,
+                    )
+                    .map_err(|err| StorageIOError::write_state_machine(&err))?;
+                    removal::finish_if_absent(&mut state.member_removal, &membership);
                     state.last_membership = StoredMembership::new(Some(entry.log_id), membership);
                     MetadataResponse {
                         request_id: String::new(),
@@ -447,6 +498,7 @@ impl RaftStateMachine<MetadataRaftConfig> for Arc<MemoryStateMachine> {
                     }
                 }
             };
+            state.last_applied = Some(entry.log_id);
             responses.push(response);
         }
         Ok(responses)

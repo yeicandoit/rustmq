@@ -1,5 +1,5 @@
 use std::{
-    collections::{hash_map::DefaultHasher, HashMap, VecDeque},
+    collections::{hash_map::DefaultHasher, BTreeSet, HashMap, VecDeque},
     hash::{Hash, Hasher},
     net::{IpAddr, Ipv4Addr},
     sync::{
@@ -14,14 +14,18 @@ use dashmap::{mapref::entry::Entry, DashMap};
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
+pub(crate) mod message_snapshot;
 #[cfg(test)]
 mod qos_persistence_tests;
 
 const CLIENT_LOCK_SHARDS: usize = 64;
-const ADMIN_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const ADMIN_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
 use crate::{
-    authorization::{AuthorizationEngine, SubscriptionAuthorization},
+    authorization::{
+        AuthorizationCacheEntry, AuthorizationEngine, AuthorizationSession,
+        SubscriptionAuthorization,
+    },
     banned::BanCatalog,
     config::{Config, PersistenceConfig},
     dashboard_users::DashboardUserCatalog,
@@ -35,7 +39,7 @@ use crate::{
         PersistentWillMessage, StoreOperation, StoreSnapshot,
     },
     protocol::{Packet, Publish, Will},
-    topic::{bucket_for_filter, bucket_for_topic, parse_filter, topic_matches},
+    topic::{bucket_for_filter, bucket_for_topic, parse_filter, topic_matches, TopicFilter},
 };
 
 #[derive(Clone, Debug)]
@@ -64,14 +68,35 @@ impl AdministrativeDisconnect {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct KeepaliveUpdate {
+    pub(crate) interval: u16,
+    pub(crate) reply: oneshot::Sender<Option<ClientSnapshot>>,
+}
+
+/// Present only while the session belongs to a live MQTT transport. Never persisted.
+#[derive(Clone, Debug)]
+pub(crate) struct LiveKeepalive {
+    pub(crate) interval: u16,
+    pub(crate) updates: mpsc::Sender<KeepaliveUpdate>,
+}
+
+pub(crate) struct ClientRegistration {
+    pub(crate) proto_ver: Option<u8>,
+    pub(crate) sender: mpsc::Sender<Outbound>,
+    pub(crate) disconnect: mpsc::Sender<()>,
+    pub(crate) administrative_disconnect: mpsc::Sender<AdministrativeDisconnect>,
+    pub(crate) authorization: Option<Arc<AuthorizationSession>>,
+    pub(crate) keepalive: Option<LiveKeepalive>,
+}
 #[derive(Clone)]
 struct ClientHandle {
     token: u64,
     sender: mpsc::Sender<Outbound>,
     disconnect: mpsc::Sender<()>,
     administrative_disconnect: mpsc::Sender<AdministrativeDisconnect>,
+    authorization: Option<Arc<AuthorizationSession>>,
 }
-
 #[derive(Clone)]
 struct DataStreamHandle {
     sender: mpsc::Sender<Outbound>,
@@ -131,9 +156,16 @@ struct ActiveWill {
 
 #[derive(Clone, Debug, Default)]
 struct Session {
+    created_at: Option<u64>,
+    connected_at: Option<u64>,
+    disconnected_at: Option<u64>,
+    ip_address: Option<IpAddr>,
+    proto_ver: Option<u8>,
+    clean_start: Option<bool>,
     principal: Option<String>,
     online: bool,
     online_generation: Option<u64>,
+    keepalive: Option<LiveKeepalive>,
     last_alive_epoch_ms: u64,
     expiry_interval: u32,
     expires_at: Option<Instant>,
@@ -142,6 +174,8 @@ struct Session {
     subscriptions: HashMap<SubscriptionKey, SubscriptionOptions>,
     inflight: VecDeque<InflightEntry>,
     offline_queue: VecDeque<QueuedDelivery>,
+    // Process-local evictions from this session’s bounded delivery FIFO.
+    mqueue_dropped: u64,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -150,6 +184,36 @@ struct SubscriptionKey {
     filter: String,
 }
 
+impl Session {
+    fn put_subscription(
+        &mut self,
+        target: DeliveryTarget,
+        filter: &TopicFilter,
+        options: SubscriptionOptions,
+    ) -> Option<SubscriptionOptions> {
+        self.subscriptions.insert(
+            SubscriptionKey {
+                target,
+                filter: filter.original.clone(),
+            },
+            options,
+        )
+    }
+}
+
+fn validate_subscription(filter: &str, options: SubscriptionOptions) -> Result<TopicFilter> {
+    anyhow::ensure!(
+        filter.len() <= usize::from(u16::MAX),
+        "topic filter exceeds MQTT UTF-8 length limit"
+    );
+    anyhow::ensure!(options.qos <= 2, "invalid subscription QoS");
+    anyhow::ensure!(options.retain_handling <= 2, "invalid retain handling");
+    let parsed = parse_filter(filter)?;
+    if parsed.shared_group.is_some() && options.no_local {
+        bail!("No Local is forbidden for shared subscriptions");
+    }
+    Ok(parsed)
+}
 #[derive(Clone, Debug)]
 struct InflightEntry {
     publish: Publish,
@@ -190,18 +254,48 @@ pub struct Status {
     pub retained: usize,
 }
 
+fn serialize_client_time<S: serde::Serializer>(
+    ms: &Option<u64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::Error as _;
+    match ms {
+        None => serializer.serialize_none(),
+        Some(ms) => {
+            let time = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(*ms) * 1_000_000)
+                .map_err(S::Error::custom)?;
+            let text = time
+                .format(&time::format_description::well_known::Rfc3339)
+                .map_err(S::Error::custom)?;
+            serializer.serialize_str(&text)
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize)]
 pub struct ClientSnapshot {
+    #[serde(serialize_with = "serialize_client_time")]
+    pub created_at: Option<u64>,
+    #[serde(serialize_with = "serialize_client_time")]
+    pub connected_at: Option<u64>,
+    #[serde(serialize_with = "serialize_client_time")]
+    pub disconnected_at: Option<u64>,
+    pub ip_address: Option<IpAddr>,
+    pub proto_ver: Option<u8>,
+    pub clean_start: Option<bool>,
     pub clientid: String,
     pub username: Option<String>,
     pub node: String,
     pub connected: bool,
+    pub keepalive: Option<u16>,
     pub online: bool,
     pub last_alive_epoch_ms: u64,
     pub expiry_interval: u32,
     pub subscriptions_cnt: usize,
     pub inflight_cnt: usize,
+    pub inflight_max: usize,
     pub mqueue_len: usize,
+    pub mqueue_max: usize,
+    pub mqueue_dropped: u64,
     pub receive_maximum: usize,
     pub durable: bool,
 }
@@ -929,9 +1023,16 @@ impl Broker {
             self.inner.sessions.insert(
                 client_id.clone(),
                 Session {
+                    created_at: None,
+                    connected_at: None,
+                    disconnected_at: None,
+                    ip_address: None,
+                    proto_ver: None,
+                    clean_start: None,
                     principal: record.principal,
                     online: false,
                     online_generation: None,
+                    keepalive: None,
                     last_alive_epoch_ms: record.last_alive_epoch_ms,
                     expiry_interval: record.expiry_interval,
                     expires_at,
@@ -940,6 +1041,7 @@ impl Broker {
                     subscriptions,
                     inflight,
                     offline_queue,
+                    mqueue_dropped: 0,
                 },
             );
             self.rebuild_control_buckets_for_session(&client_id)?;
@@ -1191,9 +1293,14 @@ impl Broker {
             client_id,
             principal,
             options,
-            sender,
-            disconnect,
-            administrative_disconnect,
+            ClientRegistration {
+                proto_ver: None,
+                sender,
+                disconnect,
+                administrative_disconnect,
+                authorization: None,
+                keepalive: None,
+            },
         )
     }
 
@@ -1202,9 +1309,7 @@ impl Broker {
         client_id: &str,
         principal: Option<&str>,
         options: ConnectionOptions,
-        sender: mpsc::Sender<Outbound>,
-        disconnect: mpsc::Sender<()>,
-        administrative_disconnect: mpsc::Sender<AdministrativeDisconnect>,
+        registration: ClientRegistration,
     ) -> (u64, bool) {
         let _client_guard = self.client_lock(client_id);
         let ConnectionOptions {
@@ -1215,6 +1320,7 @@ impl Broker {
             publisher_username,
             publisher_peerhost,
         } = options;
+        let ip_address = (!publisher_peerhost.is_unspecified()).then_some(publisher_peerhost);
         let publisher = PublisherIdentity {
             username: publisher_username,
             peerhost: publisher_peerhost,
@@ -1264,14 +1370,22 @@ impl Broker {
             publisher,
             will,
         });
+        let connected_at = Self::now_epoch_ms();
         self.inner
             .sessions
             .entry(client_id.to_owned())
             .or_insert_with(|| Session {
+                created_at: Some(connected_at),
+                connected_at: Some(connected_at),
+                disconnected_at: None,
+                ip_address,
+                proto_ver: registration.proto_ver,
+                clean_start: Some(clean_start),
                 principal: principal.clone(),
                 online: true,
                 online_generation: Some(token),
-                last_alive_epoch_ms: Self::now_epoch_ms(),
+                keepalive: None,
+                last_alive_epoch_ms: connected_at,
                 expiry_interval,
                 expires_at: None,
                 active_will: active_will.clone(),
@@ -1279,12 +1393,19 @@ impl Broker {
                 subscriptions: HashMap::new(),
                 inflight: VecDeque::new(),
                 offline_queue: VecDeque::new(),
+                mqueue_dropped: 0,
             });
         if let Some(mut session) = self.inner.sessions.get_mut(client_id) {
+            session.connected_at = Some(connected_at);
+            session.disconnected_at = None;
+            session.ip_address = ip_address;
+            session.proto_ver = registration.proto_ver;
+            session.clean_start = Some(clean_start);
             session.principal.clone_from(&principal);
             session.online = true;
             session.online_generation = Some(token);
-            session.last_alive_epoch_ms = Self::now_epoch_ms();
+            session.keepalive = registration.keepalive;
+            session.last_alive_epoch_ms = connected_at;
             session.expiry_interval = expiry_interval;
             session.expires_at = None;
             session.active_will = active_will;
@@ -1298,9 +1419,10 @@ impl Broker {
             client_id.to_owned(),
             ClientHandle {
                 token,
-                sender,
-                disconnect,
-                administrative_disconnect,
+                sender: registration.sender,
+                disconnect: registration.disconnect,
+                administrative_disconnect: registration.administrative_disconnect,
+                authorization: registration.authorization,
             },
         ) {
             self.remove_data_streams_for_connection(client_id, old.token);
@@ -1369,8 +1491,10 @@ impl Broker {
             for entry in &mut session.inflight {
                 entry.sent_on_connection = false;
             }
+            session.disconnected_at = Some(now_epoch_ms);
             session.online = false;
             session.online_generation = None;
+            session.keepalive = None;
             session.last_alive_epoch_ms = now_epoch_ms;
             session_principal.clone_from(&session.principal);
             active_will = session
@@ -1798,29 +1922,29 @@ impl Broker {
         filter: &str,
         options: SubscriptionOptions,
     ) -> Result<Vec<Publish>> {
+        let parsed = validate_subscription(filter, options)?;
+        let _guard = self.client_lock(client_id);
         self.remove_expired_retained();
-        if options.qos > 2 || options.retain_handling > 2 {
-            bail!("invalid subscription QoS");
-        }
-        let parsed = parse_filter(filter)?;
-        if parsed.shared_group.is_some() && options.no_local {
-            bail!("No Local is forbidden for shared subscriptions");
-        }
         let Some(mut session) = self.inner.sessions.get_mut(client_id) else {
             bail!("unknown session");
         };
-        let subscription_key = SubscriptionKey {
-            target,
-            filter: filter.to_owned(),
-        };
-        let is_new = !session.subscriptions.contains_key(&subscription_key);
-        session.subscriptions.insert(subscription_key, options);
+        let is_new = session.put_subscription(target, &parsed, options).is_none();
         drop(session);
         if target == DeliveryTarget::Control {
             self.persist_current_session(client_id);
         }
+        Ok(self.install_route_and_collect_retained(client_id, target, &parsed, options, is_new))
+    }
 
-        let bucket_key = bucket_for_filter(filter);
+    fn install_route_and_collect_retained(
+        &self,
+        client_id: &str,
+        target: DeliveryTarget,
+        parsed: &TopicFilter,
+        options: SubscriptionOptions,
+        is_new: bool,
+    ) -> Vec<Publish> {
+        let bucket_key = bucket_for_filter(&parsed.original);
         let mut bucket = self
             .inner
             .subscription_buckets
@@ -1838,16 +1962,15 @@ impl Broker {
             target,
             filter: parsed.filter.clone(),
             options,
-            shared_group: parsed.shared_group,
+            shared_group: parsed.shared_group.clone(),
         });
         drop(bucket);
 
         if options.retain_handling == 2 || options.retain_handling == 1 && !is_new || is_shared {
-            return Ok(Vec::new());
+            return Vec::new();
         }
 
-        Ok(self
-            .inner
+        self.inner
             .retained
             .iter()
             .filter(|item| topic_matches(&parsed.filter, item.key()))
@@ -1861,7 +1984,7 @@ impl Broker {
                 publish.topic_alias = None;
                 publish
             })
-            .collect())
+            .collect()
     }
 
     pub fn unsubscribe(&self, client_id: &str, filter: &str) {
@@ -1874,23 +1997,41 @@ impl Broker {
         target: DeliveryTarget,
         filter: &str,
     ) -> bool {
-        let mut removed = false;
-        if let Some(mut session) = self.inner.sessions.get_mut(client_id) {
-            removed = session
-                .subscriptions
-                .remove(&SubscriptionKey {
-                    target,
-                    filter: filter.to_owned(),
-                })
-                .is_some();
-        }
-        if removed && target == DeliveryTarget::Control {
-            self.persist_current_session(client_id);
-        }
         let Ok(parsed) = parse_filter(filter) else {
             return false;
         };
-        let key = bucket_for_filter(filter);
+        let _guard = self.client_lock(client_id);
+        let removed = self.unsubscribe_locked(client_id, target, &parsed);
+        if removed && target == DeliveryTarget::Control {
+            self.persist_current_session(client_id);
+        }
+        removed
+    }
+
+    // Caller holds the client lock and persists any control changes after the operation.
+    fn unsubscribe_locked(
+        &self,
+        client_id: &str,
+        target: DeliveryTarget,
+        parsed: &TopicFilter,
+    ) -> bool {
+        let removed = self
+            .inner
+            .sessions
+            .get_mut(client_id)
+            .is_some_and(|mut session| {
+                session
+                    .subscriptions
+                    .remove(&SubscriptionKey {
+                        target,
+                        filter: parsed.original.clone(),
+                    })
+                    .is_some()
+            });
+        if !removed {
+            return false;
+        }
+        let key = bucket_for_filter(&parsed.original);
         if let Some(mut bucket) = self.inner.subscription_buckets.get_mut(&key) {
             bucket.retain(|entry| {
                 !(entry.client_id == client_id
@@ -2174,6 +2315,7 @@ impl Broker {
                         .offline_queue
                         .pop_front()
                         .is_some_and(|entry| entry.target == DeliveryTarget::Control);
+                    session.mqueue_dropped = session.mqueue_dropped.saturating_add(1);
                     dropped = true;
                 }
                 session
@@ -2594,29 +2736,44 @@ impl Broker {
         maximum: usize,
         mut matches: impl FnMut(&str, Option<&str>, bool) -> bool,
     ) -> std::result::Result<Vec<ClientSnapshot>, SnapshotLimitExceeded> {
+        self.clients_snapshot_filtered(node, maximum, None, None, None, |id, user, online, _, _| {
+            matches(id, user, online)
+        })
+    }
+    pub(crate) fn clients_snapshot_filtered(
+        &self,
+        node: &str,
+        maximum: usize,
+        clean_start: Option<bool>,
+        proto_ver: Option<u8>,
+        ip_address: Option<IpAddr>,
+        mut matches: impl FnMut(&str, Option<&str>, bool, Option<u64>, Option<u64>) -> bool,
+    ) -> std::result::Result<Vec<ClientSnapshot>, SnapshotLimitExceeded> {
         self.remove_expired_sessions();
         let mut snapshots = Vec::new();
         for session in &self.inner.sessions {
-            if !matches(session.key(), session.principal.as_deref(), session.online) {
+            if ip_address.is_some() && ip_address != session.ip_address {
+                continue;
+            }
+            if proto_ver.is_some() && proto_ver != session.proto_ver {
+                continue;
+            }
+            if clean_start.is_some() && clean_start != session.clean_start {
+                continue;
+            }
+            if !matches(
+                session.key(),
+                session.principal.as_deref(),
+                session.online,
+                session.created_at,
+                session.connected_at,
+            ) {
                 continue;
             }
             if snapshots.len() == maximum {
                 return Err(SnapshotLimitExceeded);
             }
-            snapshots.push(ClientSnapshot {
-                clientid: session.key().clone(),
-                username: session.principal.clone(),
-                node: node.to_owned(),
-                connected: session.online,
-                online: session.online,
-                last_alive_epoch_ms: session.last_alive_epoch_ms,
-                expiry_interval: session.expiry_interval,
-                subscriptions_cnt: session.subscriptions.len(),
-                inflight_cnt: session.inflight.len(),
-                mqueue_len: session.offline_queue.len(),
-                receive_maximum: session.receive_maximum,
-                durable: session.expiry_interval != 0,
-            });
+            snapshots.push(self.client_snapshot(session.key(), node, &session));
         }
         snapshots.sort_by(|left, right| left.clientid.cmp(&right.clientid));
         Ok(snapshots)
@@ -2628,20 +2785,66 @@ impl Broker {
         self.inner
             .sessions
             .get(client_id)
-            .map(|session| ClientSnapshot {
-                clientid: client_id.to_owned(),
-                username: session.principal.clone(),
-                node: node.to_owned(),
-                connected: session.online,
-                online: session.online,
-                last_alive_epoch_ms: session.last_alive_epoch_ms,
-                expiry_interval: session.expiry_interval,
-                subscriptions_cnt: session.subscriptions.len(),
-                inflight_cnt: session.inflight.len(),
-                mqueue_len: session.offline_queue.len(),
-                receive_maximum: session.receive_maximum,
-                durable: session.expiry_interval != 0,
+            .map(|session| self.client_snapshot(client_id, node, &session))
+    }
+    fn client_snapshot(&self, client_id: &str, node: &str, session: &Session) -> ClientSnapshot {
+        ClientSnapshot {
+            created_at: session.created_at,
+            connected_at: session.connected_at,
+            disconnected_at: session.disconnected_at,
+            ip_address: session.ip_address,
+            proto_ver: session.proto_ver,
+            clean_start: session.clean_start,
+            clientid: client_id.to_owned(),
+            username: session.principal.clone(),
+            node: node.to_owned(),
+            connected: session.online,
+            keepalive: session.keepalive.as_ref().map(|k| k.interval),
+            online: session.online,
+            last_alive_epoch_ms: session.last_alive_epoch_ms,
+            expiry_interval: session.expiry_interval,
+            subscriptions_cnt: session.subscriptions.len(),
+            inflight_cnt: session.inflight.len(),
+            inflight_max: self.inner.inflight_limit,
+            mqueue_max: self.inner.offline_queue_limit,
+            mqueue_dropped: session.mqueue_dropped,
+            mqueue_len: session.offline_queue.len(),
+            receive_maximum: session.receive_maximum,
+            durable: session.expiry_interval != 0,
+        }
+    }
+
+    /// Inspect the local routing buckets, not retained publications or delivery history.
+    pub(crate) fn has_topic_route(&self, parsed: &crate::topic::TopicFilter) -> bool {
+        self.remove_expired_sessions();
+        self.inner
+            .subscription_buckets
+            .get(&bucket_for_filter(&parsed.original))
+            .is_some_and(|bucket| {
+                bucket.iter().any(|entry| {
+                    entry.filter == parsed.filter && entry.shared_group == parsed.shared_group
+                })
             })
+    }
+
+    pub(crate) fn topic_routes_bounded(
+        &self,
+        maximum: usize,
+    ) -> std::result::Result<Vec<String>, SnapshotLimitExceeded> {
+        self.remove_expired_sessions();
+        let mut routes = BTreeSet::new();
+        for bucket in &self.inner.subscription_buckets {
+            for entry in bucket.value() {
+                let topic = match &entry.shared_group {
+                    Some(group) => format!("$share/{group}/{}", entry.filter),
+                    None => entry.filter.clone(),
+                };
+                if routes.insert(topic) && routes.len() > maximum {
+                    return Err(SnapshotLimitExceeded);
+                }
+            }
+        }
+        Ok(routes.into_iter().collect())
     }
 
     pub fn subscriptions_snapshot_bounded(
@@ -2814,7 +3017,7 @@ impl Broker {
             }
         };
         if let Some(completion) = completion {
-            tokio::time::timeout(ADMIN_DISCONNECT_TIMEOUT, completion)
+            tokio::time::timeout(ADMIN_COMMAND_TIMEOUT, completion)
                 .await
                 .map_err(|_| anyhow::anyhow!("administrative disconnect timed out"))?
                 .map_err(|_| {
@@ -2843,7 +3046,7 @@ impl Broker {
                 .map_err(|error| anyhow::anyhow!("enqueue administrative disconnect: {error}"))?;
             receiver
         };
-        tokio::time::timeout(ADMIN_DISCONNECT_TIMEOUT, completion)
+        tokio::time::timeout(ADMIN_COMMAND_TIMEOUT, completion)
             .await
             .map_err(|_| anyhow::anyhow!("administrative disconnect timed out"))?
             .map_err(|_| {
@@ -2852,60 +3055,198 @@ impl Broker {
         Ok(true)
     }
 
+    pub(crate) async fn set_client_keepalive(
+        &self,
+        client_id: &str,
+        interval: u16,
+    ) -> Result<Option<ClientSnapshot>> {
+        let (reply, result) = oneshot::channel();
+        {
+            let Some(session) = self.inner.sessions.get(client_id) else {
+                return Ok(None);
+            };
+            let Some(live) = &session.keepalive else {
+                return Ok(None);
+            };
+            match live.updates.try_send(KeepaliveUpdate { interval, reply }) {
+                Ok(()) => (),
+                Err(mpsc::error::TrySendError::Closed(_)) => return Ok(None),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    bail!("client keepalive update queue is full")
+                }
+            }
+        }
+        // A closed reply means the observed transport exited; never retry on its replacement.
+        Ok(tokio::time::timeout(ADMIN_COMMAND_TIMEOUT, result)
+            .await
+            .context("client keepalive update timed out")?
+            .unwrap_or(None))
+    }
+
+    /// Called by the connection task, before it acknowledges the timer reset.
+    pub(crate) fn apply_client_keepalive(
+        &self,
+        client_id: &str,
+        token: u64,
+        interval: u16,
+        node: &str,
+    ) -> Option<ClientSnapshot> {
+        let mut session = self.inner.sessions.get_mut(client_id)?;
+        if session.online_generation != Some(token) {
+            return None;
+        }
+        session.keepalive.as_mut()?.interval = interval;
+        Some(self.client_snapshot(client_id, node, &session))
+    }
+
+    // Pin inspection and clearing to one registered generation. Never look up a durable
+    // session or carry this handle across an await. Broker-only registrations have no ACL cache.
+    fn with_online_authorization<T>(
+        &self,
+        client_id: &str,
+        f: impl FnOnce(Option<&AuthorizationSession>) -> T,
+    ) -> Option<T> {
+        let _guard = self.client_lock(client_id);
+        let auth = self.inner.clients.get(client_id)?.authorization.clone();
+        Some(f(auth.as_deref()))
+    }
+
+    pub(crate) fn client_authz_cache(
+        &self,
+        client_id: &str,
+        limit: usize,
+    ) -> Result<Option<Vec<AuthorizationCacheEntry>>, SnapshotLimitExceeded> {
+        self.with_online_authorization(client_id, |auth| match auth {
+            Some(session) => session.cache_snapshot(limit).ok_or(SnapshotLimitExceeded),
+            None => Ok(Vec::new()),
+        })
+        .transpose()
+    }
+
+    pub(crate) fn clear_client_authz_cache(&self, client_id: &str) -> bool {
+        self.with_online_authorization(client_id, |auth| {
+            if let Some(session) = auth {
+                session.clear_cache();
+            }
+        })
+        .is_some()
+    }
+
     pub fn admin_subscribe(
         &self,
         client_id: &str,
         filter: &str,
         options: SubscriptionOptions,
     ) -> Result<SubscriptionSnapshot> {
-        let _client_guard = self.client_lock(client_id);
-        let Some(client) = self.inner.clients.get(client_id) else {
-            bail!("unknown online session");
-        };
-        let generation = client.token;
-        drop(client);
-        let durable = self
-            .inner
-            .sessions
-            .get(client_id)
-            .filter(|session| session.online && session.online_generation == Some(generation))
-            .map(|session| session.expiry_interval != 0)
+        let mut rows = self
+            .admin_subscribe_batch(client_id, [(filter, options)])?
             .context("unknown online session")?;
-        let retained = self.subscribe_with_options(client_id, filter, options)?;
-        for publish in retained {
-            self.deliver_prepared(client_id, publish);
-        }
-        Ok(SubscriptionSnapshot {
-            clientid: client_id.to_owned(),
-            topic: filter.to_owned(),
-            qos: options.qos,
-            nl: options.no_local,
-            rap: options.retain_as_published,
-            rh: options.retain_handling,
-            durable,
-            target: "control",
-        })
+        Ok(rows.pop().expect("one snapshot per subscription"))
     }
 
-    pub fn admin_unsubscribe(&self, client_id: &str, filter: &str) -> Result<bool> {
-        parse_filter(filter)?;
-        let _client_guard = self.client_lock(client_id);
-        let Some(client) = self.inner.clients.get(client_id) else {
-            bail!("unknown online session");
+    /// Validate the entire batch, then pin all changes to one online generation.
+    pub(crate) fn admin_subscribe_batch<'a>(
+        &self,
+        client_id: &str,
+        items: impl IntoIterator<Item = (&'a str, SubscriptionOptions)>,
+    ) -> Result<Option<Vec<SubscriptionSnapshot>>> {
+        let items = items
+            .into_iter()
+            .map(|(filter, opts)| Ok((validate_subscription(filter, opts)?, opts)))
+            .collect::<Result<Vec<_>>>()?;
+        let _guard = self.client_lock(client_id);
+        let Some(generation) = self.inner.clients.get(client_id).map(|c| c.token) else {
+            return Ok(None);
         };
-        let generation = client.token;
-        drop(client);
+        let Some(mut session) = self
+            .inner
+            .sessions
+            .get_mut(client_id)
+            .filter(|s| s.online && s.online_generation == Some(generation))
+        else {
+            return Ok(None);
+        };
+        let durable = session.expiry_interval != 0;
+        let mut changed = false;
+        let target = DeliveryTarget::Control;
+        let installs: Vec<_> = items
+            .into_iter()
+            .map(|(filter, opts)| {
+                let previous = session.put_subscription(target, &filter, opts);
+                changed |= previous != Some(opts);
+                (filter, opts, previous.is_none())
+            })
+            .collect();
+        if changed {
+            self.apply_store(vec![self.session_put(client_id, &mut session)]);
+        }
+        drop(session);
+        let mut rows = Vec::with_capacity(installs.len());
+        if !installs.is_empty() {
+            self.remove_expired_retained();
+        }
+        for (filter, opts, is_new) in installs {
+            for publish in
+                self.install_route_and_collect_retained(client_id, target, &filter, opts, is_new)
+            {
+                self.deliver_prepared(client_id, publish);
+            }
+            rows.push(SubscriptionSnapshot {
+                clientid: client_id.to_owned(),
+                topic: filter.original,
+                qos: opts.qos,
+                nl: opts.no_local,
+                rap: opts.retain_as_published,
+                rh: opts.retain_handling,
+                durable,
+                target: "control",
+            });
+        }
+        Ok(Some(rows))
+    }
+    pub fn admin_unsubscribe(&self, client_id: &str, filter: &str) -> Result<bool> {
+        self.admin_unsubscribe_batch(client_id, std::iter::once(filter))?
+            .map(|count| count != 0)
+            .context("unknown online session")
+    }
+
+    /// None means the client has no current online session. Missing filters are no-ops.
+    pub(crate) fn admin_unsubscribe_batch<'a>(
+        &self,
+        client_id: &str,
+        filters: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Option<usize>> {
+        let filters = filters
+            .into_iter()
+            .map(|filter| {
+                anyhow::ensure!(
+                    filter.len() <= usize::from(u16::MAX),
+                    "topic filter exceeds MQTT UTF-8 length limit"
+                );
+                parse_filter(filter)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let _guard = self.client_lock(client_id);
+        let Some(generation) = self.inner.clients.get(client_id).map(|client| client.token) else {
+            return Ok(None);
+        };
         if !self
             .inner
             .sessions
             .get(client_id)
-            .is_some_and(|session| session.online && session.online_generation == Some(generation))
+            .is_some_and(|s| s.online && s.online_generation == Some(generation))
         {
-            bail!("unknown online session");
+            return Ok(None);
         }
-        Ok(self.unsubscribe_target(client_id, DeliveryTarget::Control, filter))
+        let removed = filters
+            .iter()
+            .filter(|filter| self.unsubscribe_locked(client_id, DeliveryTarget::Control, filter))
+            .count();
+        if removed != 0 {
+            self.persist_current_session(client_id);
+        }
+        Ok(Some(removed))
     }
-
     pub fn delete_retained(&self, topic: &str) -> bool {
         let revision = match self.inner.retained.entry(topic.to_owned()) {
             Entry::Occupied(entry) => {

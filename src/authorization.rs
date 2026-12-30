@@ -3,6 +3,7 @@ use std::{
     fmt,
     str::FromStr,
     sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{bail, Context, Result};
@@ -107,13 +108,15 @@ impl Default for AuthorizationConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum AuthorizationAction {
     Publish,
     Subscribe,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum AuthorizationDecision {
     Allow,
     Deny,
@@ -464,19 +467,26 @@ impl AuthorizationEngine {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct CacheKey {
-    action: AuthorizationAction,
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+struct CacheAccess {
+    action_type: AuthorizationAction,
     qos: u8,
-    retain: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retain: Option<bool>,
+}
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct AuthorizationCacheEntry {
+    access: CacheAccess,
     topic: String,
+    result: AuthorizationDecision,
+    updated_time: u64,
 }
 
 #[derive(Debug)]
 pub struct AuthorizationSession {
     engine: Arc<AuthorizationEngine>,
     context: AuthorizationContext,
-    cache: Mutex<VecDeque<(CacheKey, AuthorizationDecision)>>,
+    cache: Mutex<VecDeque<AuthorizationCacheEntry>>,
 }
 
 impl AuthorizationSession {
@@ -511,19 +521,18 @@ impl AuthorizationSession {
         qos: u8,
         retain: bool,
     ) -> AuthorizationDecision {
-        let key = CacheKey {
-            action,
+        let access = CacheAccess {
+            action_type: action,
             qos,
-            retain,
-            topic: normalized.to_owned(),
+            retain: (action == AuthorizationAction::Publish).then_some(retain),
         };
-        let mut cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(index) = cache.iter().position(|(cached, _)| cached == &key) {
+        let mut cache = self.lock_cache();
+        if let Some(index) = cache
+            .iter()
+            .position(|cached| cached.access == access && cached.topic == normalized)
+        {
             let entry = cache.remove(index).expect("cached index exists");
-            let decision = entry.1;
+            let decision = entry.result;
             cache.push_front(entry);
             return decision;
         }
@@ -533,8 +542,36 @@ impl AuthorizationSession {
         if cache.len() == self.engine.cache_capacity {
             cache.pop_back();
         }
-        cache.push_front((key, decision));
+        let updated_time = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        cache.push_front(AuthorizationCacheEntry {
+            access,
+            topic: normalized.to_owned(),
+            result: decision,
+            updated_time,
+        });
         decision
+    }
+
+    fn lock_cache(&self) -> std::sync::MutexGuard<'_, VecDeque<AuthorizationCacheEntry>> {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Most recently used first. Refuse an oversized read before cloning any topics.
+    pub(crate) fn cache_snapshot(&self, limit: usize) -> Option<Vec<AuthorizationCacheEntry>> {
+        let cache = self.lock_cache();
+        (cache.len() <= limit).then(|| cache.iter().cloned().collect())
+    }
+
+    pub(crate) fn clear_cache(&self) {
+        self.lock_cache().clear();
     }
 }
 

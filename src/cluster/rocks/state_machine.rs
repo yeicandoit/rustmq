@@ -24,7 +24,10 @@ use super::{
 };
 use crate::cluster::{
     metadata::MetadataStateReader,
-    partition::{apply_partition_command, validate_partition_write},
+    partition::{
+        apply_cutover, apply_partition_command, apply_partition_membership, removal,
+        validate_partition_write, CutoverAuthority,
+    },
     MetadataCommand, MetadataCommandV1, MetadataNode, MetadataRaftConfig, MetadataRequest,
     MetadataResponse, MetadataResult, MetadataValue, NodeId, PartitionAssignment,
     PartitionFenceError, PartitionMigration, PartitionWriteFence,
@@ -57,6 +60,8 @@ struct PersistedApplicationState {
     responses: BTreeMap<String, MetadataResponse>,
     #[serde(default)]
     partition_migrations: BTreeMap<u32, PartitionMigration>,
+    #[serde(default)]
+    member_removal: Option<crate::cluster::types::MemberRemoval>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -68,11 +73,15 @@ struct RocksMachineState {
 
 impl RocksMachineState {
     fn apply(&mut self, request: MetadataRequest) -> MetadataResponse {
-        if let Some(response) = self.application.responses.get(&request.request_id) {
-            return response.clone();
+        // Internal commands are idempotent against replicated intent, never client receipts.
+        let internal = matches!(request.command, MetadataCommand::V5BeginRemoval { .. });
+        if !internal {
+            if let Some(response) = self.application.responses.get(&request.request_id) {
+                return response.clone();
+            }
         }
 
-        let response = if request.request_id.is_empty() {
+        let response = if !internal && request.request_id.is_empty() {
             MetadataResponse {
                 request_id: request.request_id.clone(),
                 result: MetadataResult::Rejected {
@@ -80,20 +89,48 @@ impl RocksMachineState {
                 },
             }
         } else {
+            let guarded = matches!(request.command, MetadataCommand::V3(_));
             let result = match request.command {
+                MetadataCommand::V5BeginRemoval {
+                    node_id,
+                    expected_membership,
+                } => removal::begin(
+                    &mut self.application.member_removal,
+                    &mut self.application.revision,
+                    &self.application.partition_assignments,
+                    &self.last_membership,
+                    node_id,
+                    expected_membership,
+                ),
                 MetadataCommand::V1(command) => self.apply_v1(command),
-                MetadataCommand::V2(command) => {
-                    let committed_nodes = self
-                        .last_membership
-                        .nodes()
-                        .map(|(id, _)| *id)
-                        .collect::<BTreeSet<_>>();
+                MetadataCommand::V4Cutover {
+                    partition_id,
+                    migration_id,
+                    sealed_source,
+                } => apply_cutover(
+                    &mut self.application.partition_assignments,
+                    &mut self.application.partition_migrations,
+                    &mut self.application.revision,
+                    &removal::placement_nodes(
+                        &self.last_membership,
+                        self.application.member_removal.as_ref(),
+                    ),
+                    partition_id,
+                    migration_id,
+                    CutoverAuthority::Sealed(sealed_source),
+                ),
+                MetadataCommand::V2(command) | MetadataCommand::V3(command) => {
+                    let placement_nodes = removal::placement_nodes(
+                        &self.last_membership,
+                        self.application.member_removal.as_ref(),
+                    );
                     apply_partition_command(
                         &mut self.application.partition_assignments,
                         &mut self.application.partition_migrations,
                         &mut self.application.revision,
-                        &committed_nodes,
+                        &placement_nodes,
                         command,
+                        guarded,
                     )
                 }
             };
@@ -102,7 +139,7 @@ impl RocksMachineState {
                 result,
             }
         };
-        if !request.request_id.is_empty() {
+        if !internal && !request.request_id.is_empty() {
             self.application
                 .responses
                 .insert(request.request_id, response.clone());
@@ -301,6 +338,33 @@ impl RocksStateMachine {
         }))
     }
 
+    pub(crate) async fn witness_plan(
+        &self,
+        local: NodeId,
+        partition: u32,
+    ) -> Option<(LogId<NodeId>, Vec<NodeId>, usize)> {
+        let state = self.state.read().await;
+        let [voters] = state
+            .last_membership
+            .membership()
+            .get_joint_config()
+            .as_slice()
+        else {
+            return None;
+        };
+        let a = state.application.partition_assignments.get(&partition)?;
+        if a.owner != local || !voters.contains(&local) {
+            return None;
+        }
+        let needed = (voters.len() / 2).max(a.replicas.len() / 2) + 1;
+        let peers: Vec<_> = a.replicas.intersection(voters).copied().collect();
+        (peers.len() >= needed).then_some((state.last_applied?, peers, needed))
+    }
+    pub(crate) async fn witness_prefix(&self, prefix: LogId<NodeId>) -> Result<bool> {
+        let state = self.state.read().await;
+        Ok(state.last_applied == Some(prefix)
+            && RocksLogStore::new(self.store.clone()).no_log_after(prefix.index)?)
+    }
     /// Hold the local assignment stable through the synchronous owner-side dispatch.
     pub(crate) async fn with_partition_fence<T>(
         &self,
@@ -317,10 +381,14 @@ impl RocksStateMachine {
             "owner has not applied the confirmed metadata read index"
         );
         let members = state.last_membership.nodes().map(|(id, _)| *id).collect();
-        Ok(
-            validate_partition_write(&state.application.partition_assignments, &members, fence)
-                .map(|_| dispatch()),
+        Ok(validate_partition_write(
+            &state.application.partition_assignments,
+            &state.application.partition_migrations,
+            &members,
+            state.application.member_removal.as_ref(),
+            fence,
         )
+        .map(|_| dispatch()))
     }
 
     fn persist(&self, state: &RocksMachineState) -> Result<(), io::Error> {
@@ -466,6 +534,18 @@ impl MetadataStateReader for RocksStateMachine {
         })
     }
 
+    fn member_removal(
+        &self,
+    ) -> crate::cluster::metadata::MetadataStateFuture<
+        '_,
+        Option<crate::cluster::types::MemberRemoval>,
+    > {
+        Box::pin(async move {
+            self.store.ensure_healthy()?;
+            Ok(self.state.read().await.application.member_removal.clone())
+        })
+    }
+
     fn partition_migration(
         &self,
         partition_id: u32,
@@ -506,7 +586,9 @@ impl MetadataStateReader for RocksStateMachine {
                 .collect::<BTreeSet<_>>();
             Ok(validate_partition_write(
                 &state.application.partition_assignments,
+                &state.application.partition_migrations,
                 &committed_nodes,
+                state.application.member_removal.as_ref(),
                 fence,
             ))
         })
@@ -593,6 +675,16 @@ impl RaftStateMachine<MetadataRaftConfig> for Arc<RocksStateMachine> {
                 },
                 EntryPayload::Normal(request) => updated.apply(request),
                 EntryPayload::Membership(membership) => {
+                    let app = &mut updated.application;
+                    apply_partition_membership(
+                        &mut app.partition_assignments,
+                        &mut app.partition_migrations,
+                        &mut app.revision,
+                        &updated.last_membership,
+                        &membership,
+                    )
+                    .map_err(write_state_error)?;
+                    removal::finish_if_absent(&mut updated.application.member_removal, &membership);
                     updated.last_membership = StoredMembership::new(Some(entry.log_id), membership);
                     MetadataResponse {
                         request_id: String::new(),
@@ -949,8 +1041,321 @@ mod tests {
         assert_eq!(decoded.revision, 7);
         assert!(decoded.partition_assignments.is_empty());
         assert!(decoded.partition_migrations.is_empty());
+        assert!(decoded.member_removal.is_none());
     }
 
+    fn membership(ids: &[u64]) -> openraft::Membership<NodeId, MetadataNode> {
+        let voters = ids
+            .iter()
+            .copied()
+            .map(NodeId::new)
+            .collect::<BTreeSet<_>>();
+        openraft::Membership::new(vec![voters.clone()], voters)
+    }
+    fn advance(id: u64, phase: crate::cluster::MigrationPhase) -> MetadataCommandV2 {
+        MetadataCommandV2::AdvanceMigration {
+            partition_id: 7,
+            migration_id: id,
+            phase,
+        }
+    }
+    fn cutover(id: u64, source: Option<u64>) -> MetadataCommand {
+        MetadataCommand::V4Cutover {
+            partition_id: 7,
+            migration_id: id,
+            sealed_source: source.map(NodeId::new),
+        }
+    }
+    fn apply(
+        state: &mut RocksMachineState,
+        request_id: &str,
+        command: MetadataCommand,
+    ) -> MetadataResult {
+        state
+            .apply(MetadataRequest {
+                request_id: request_id.into(),
+                command,
+            })
+            .result
+    }
+    fn prepare() -> MetadataCommandV2 {
+        MetadataCommandV2::PrepareMigration {
+            partition_id: 7,
+            expected_epoch: 1,
+            target_owner: NodeId::new(2),
+            target_replicas: BTreeSet::from([NodeId::new(2)]),
+        }
+    }
+    fn catch_up_state() -> RocksMachineState {
+        use crate::cluster::MigrationPhase::CatchUp;
+        let mut state = RocksMachineState {
+            last_membership: StoredMembership::new(None, membership(&[1, 2])),
+            ..Default::default()
+        };
+        let owner = NodeId::new(1);
+        for (key, cmd) in [
+            (
+                "assign",
+                MetadataCommandV2::AssignPartition {
+                    partition_id: 7,
+                    owner,
+                    replicas: BTreeSet::from([owner]),
+                    expected_epoch: Some(0),
+                },
+            ),
+            ("prepare", prepare()),
+            ("catch", advance(2, CatchUp)),
+        ] {
+            apply(&mut state, key, MetadataCommand::V3(cmd));
+        }
+        assert_eq!(state.application.partition_migrations[&7].phase, CatchUp);
+        state
+    }
+    #[tokio::test]
+    async fn removal_survives_restart_and_fences_dispatch_until_member_leaves() {
+        use crate::cluster::types::MemberRemoval;
+        let (one, two) = (NodeId::new(1), NodeId::new(2));
+        let log = |index| LogId::new(openraft::CommittedLeaderId::new(1, one), index);
+        let dir = tempfile::tempdir().unwrap();
+        let (_, machine) = open_rocks_storage(dir.path()).unwrap();
+        let mut state = catch_up_state();
+        state.last_membership = StoredMembership::new(Some(log(1)), membership(&[1, 2]));
+        state.last_applied = Some(log(6));
+        let begin = |node_id, index| MetadataCommand::V5BeginRemoval {
+            node_id,
+            expected_membership: log(index),
+        };
+        let receipt = state.application.responses["assign"].clone();
+        let removal = MemberRemoval {
+            node_id: two,
+            generation: 4,
+            owners: BTreeSet::from([one]),
+        };
+        let expected = MetadataResult::RemovalPrepared {
+            removal: removal.clone(),
+        };
+        assert!(matches!(
+            apply(&mut state, "assign", begin(two, 2)),
+            MetadataResult::Rejected { .. }
+        ));
+        assert!(matches!(
+            apply(&mut state, "assign", begin(NodeId::new(3), 1)),
+            MetadataResult::Rejected { .. }
+        ));
+        assert_eq!(apply(&mut state, "assign", begin(two, 1)), expected);
+        assert_eq!(state.application.responses["assign"], receipt);
+        assert_eq!(apply(&mut state, "", begin(two, 1)), expected);
+        assert!(matches!(
+            apply(&mut state, "", begin(one, 1)),
+            MetadataResult::Rejected { .. }
+        ));
+        assert!(matches!(
+            apply(
+                &mut state,
+                "cutover",
+                MetadataCommand::V2(advance(2, crate::cluster::MigrationPhase::Cutover))
+            ),
+            MetadataResult::Rejected { .. }
+        ));
+        let plan = MetadataCommandV2::PlanPartition {
+            partition_id: 8,
+            owner: one,
+            replicas: BTreeSet::from([one, two]),
+            expected_epoch: None,
+        };
+        assert!(matches!(
+            apply(&mut state, "plan", MetadataCommand::V3(plan)),
+            MetadataResult::Rejected { .. }
+        ));
+        assert_eq!(state.application.revision, removal.generation);
+        machine.persist(&state).unwrap();
+        drop(machine);
+        let (_, mut machine) = open_rocks_storage(dir.path()).unwrap();
+        assert_eq!(
+            machine.member_removal().await.unwrap(),
+            Some(removal.clone())
+        );
+        let fence = PartitionWriteFence {
+            partition_id: 7,
+            target_owner: one,
+            source_node: two,
+            ownership_epoch: 1,
+        };
+        for blocked in [
+            fence,
+            PartitionWriteFence {
+                source_node: one,
+                target_owner: two,
+                ..fence
+            },
+        ] {
+            assert_eq!(
+                machine
+                    .with_partition_fence(6, blocked, || panic!("revoked dispatch"))
+                    .await
+                    .unwrap(),
+                Err::<(), _>(PartitionFenceError::MemberRevoking {
+                    node_id: two,
+                    generation: 4
+                })
+            );
+        }
+        let demoted =
+            openraft::Membership::new(vec![BTreeSet::from([one])], BTreeSet::from([one, two]));
+        for (index, members, pending) in [(7, demoted, Some(removal)), (8, membership(&[1]), None)]
+        {
+            machine
+                .apply([Entry {
+                    log_id: log(index),
+                    payload: EntryPayload::Membership(members),
+                }])
+                .await
+                .unwrap();
+            assert_eq!(machine.member_removal().await.unwrap(), pending);
+        }
+        let mut state = machine.state.write().await;
+        assert!(matches!(
+            apply(&mut state, "assign", begin(one, 8)),
+            MetadataResult::Rejected { .. }
+        ));
+    }
+    #[tokio::test]
+    async fn sealing_blocks_delivery_until_matching_abort_or_proven_cutover() {
+        use crate::cluster::MigrationPhase::{Aborted, CatchUp, Cleanup, Cutover, Sealing};
+        use MetadataCommand::{V2, V3};
+        let dir = tempfile::tempdir().unwrap();
+        let (_, machine) = open_rocks_storage(dir.path()).unwrap();
+        let mut state = catch_up_state();
+        assert!(matches!(
+            apply(&mut state, "premature", cutover(2, Some(1))),
+            MetadataResult::Rejected { .. }
+        ));
+        apply(&mut state, "seal", V3(advance(2, Sealing)));
+        for (key, cmd) in [
+            ("v2", V2(advance(2, Cutover))),
+            ("v3", V3(advance(2, Cutover))),
+            ("unsigned", cutover(2, None)),
+            ("wrong owner", cutover(2, Some(2))),
+            ("wrong abort", V3(advance(1, Aborted))),
+        ] {
+            assert!(
+                matches!(apply(&mut state, key, cmd), MetadataResult::Rejected { .. }),
+                "{key}"
+            );
+        }
+        state.last_applied = Some(LogId::new(
+            openraft::CommittedLeaderId::new(1, NodeId::new(1)),
+            9,
+        ));
+        *machine.state.write().await = state;
+        let fence = PartitionWriteFence {
+            partition_id: 7,
+            target_owner: NodeId::new(1),
+            source_node: NodeId::new(2),
+            ownership_epoch: 1,
+        };
+        let sealed = PartitionFenceError::PartitionSealed {
+            partition_id: 7,
+            migration_id: 2,
+        };
+        assert_eq!(
+            machine.validate_partition_write(fence).await.unwrap(),
+            Err(sealed.clone())
+        );
+        assert_eq!(
+            machine
+                .with_partition_fence(9, fence, || panic!("sealed dispatch"))
+                .await
+                .unwrap(),
+            Err::<(), _>(sealed)
+        );
+        {
+            let mut state = machine.state.write().await;
+            apply(&mut state, "abort", V3(advance(2, Aborted)));
+        }
+        assert!(machine
+            .with_partition_fence(9, fence, || ())
+            .await
+            .unwrap()
+            .is_ok());
+        let mut state = machine.state.write().await;
+        let MetadataResult::MigrationUpdated { migration } =
+            apply(&mut state, "retry", V3(prepare()))
+        else {
+            panic!("expected new migration")
+        };
+        let id = migration.migration_id;
+        for (key, phase) in [("catch2", CatchUp), ("seal2", Sealing)] {
+            apply(&mut state, key, V3(advance(id, phase)));
+        }
+        assert!(matches!(
+            apply(&mut state, "old proof", cutover(2, Some(1))),
+            MetadataResult::Rejected { .. }
+        ));
+        let receipt = apply(&mut state, "confirmed", cutover(id, Some(1)));
+        assert!(
+            matches!(&receipt,MetadataResult::MigrationUpdated { migration } if migration.phase == Cutover)
+        );
+        assert_eq!(apply(&mut state, "repeat", cutover(id, None)), receipt);
+        apply(&mut state, "cleanup", V3(advance(id, Cleanup)));
+        assert_eq!(apply(&mut state, "confirmed", cutover(id, None)), receipt);
+        assert_eq!(
+            state.application.partition_assignments[&7].ownership_epoch,
+            2
+        );
+    }
+    #[test]
+    fn sealing_obeys_membership_revocation_and_legacy_replay() {
+        use crate::cluster::MigrationPhase::{Aborted, Cutover, Sealing};
+        use MetadataCommand::{V2, V3};
+        let change_members = |state: &mut RocksMachineState, ids: &[u64]| {
+            let next = membership(ids);
+            let app = &mut state.application;
+            apply_partition_membership(
+                &mut app.partition_assignments,
+                &mut app.partition_migrations,
+                &mut app.revision,
+                &state.last_membership,
+                &next,
+            )
+            .unwrap();
+            state.last_membership = StoredMembership::new(None, next);
+        };
+        for sealed in [false, true] {
+            let mut state = catch_up_state();
+            if sealed {
+                apply(&mut state, "seal", V3(advance(2, Sealing)));
+            }
+            change_members(&mut state, &[1]);
+            change_members(&mut state, &[1, 2]);
+            assert!(!state.application.partition_migrations[&7].target_membership_intact);
+            if sealed {
+                assert!(matches!(
+                    apply(&mut state, "confirmed", cutover(2, Some(1))),
+                    MetadataResult::Rejected { .. }
+                ));
+                change_members(&mut state, &[2]);
+                change_members(&mut state, &[1, 2]);
+                assert_eq!(state.application.partition_migrations[&7].phase, Aborted);
+                assert_eq!(
+                    state.application.partition_assignments[&7].ownership_epoch,
+                    2
+                );
+            } else {
+                assert!(matches!(
+                    apply(&mut state, "seal", V3(advance(2, Sealing))),
+                    MetadataResult::Rejected { .. }
+                ));
+                assert!(matches!(
+                    apply(&mut state, "guarded", V3(advance(2, Cutover))),
+                    MetadataResult::Rejected { .. }
+                ));
+                assert!(
+                    matches!(apply(&mut state,"legacy",V2(advance(2,Cutover))), MetadataResult::MigrationUpdated {migration} if migration.phase == Cutover)
+                );
+            }
+        }
+    }
     #[tokio::test]
     async fn incomplete_state_record_set_fails_startup() {
         let directory = tempfile::tempdir().expect("temporary RocksDB directory");

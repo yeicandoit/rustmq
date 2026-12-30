@@ -131,6 +131,29 @@ impl RocksLogStore {
         Ok(None)
     }
 
+    /// Check the first key past the applied prefix, without decoding log payloads.
+    /// Read the purge marker *after* the seek: concurrent compaction cannot hide
+    /// a newer acknowledged entry by moving it from the log to last-purged.
+    pub(super) fn no_log_after(&self, index: u64) -> io::Result<bool> {
+        self.store.ensure_healthy()?;
+        let cf = self.store.db().cf_handle(CF_RAFT_LOG).ok_or_else(|| {
+            self.store
+                .fail("resolve log", missing_column_family(CF_RAFT_LOG))
+        })?;
+        if let Some(next) = index.checked_add(1) {
+            let mut iter = self.store.db().raw_iterator_cf(&cf);
+            iter.seek(entry_key(next));
+            let newer = iter.key().and_then(entry_index).is_some();
+            iter.status()
+                .map_err(|e| self.store.fail("inspect witness log suffix", e))?;
+            if newer {
+                return Ok(false);
+            }
+        }
+        Ok(self
+            .read_value::<LogId<NodeId>>(CF_RAFT_LOG, LAST_PURGED_KEY)?
+            .is_none_or(|id| id.index <= index))
+    }
     fn append_entries<I>(&self, entries: I) -> Result<(), io::Error>
     where
         I: IntoIterator<Item = Entry<MetadataRaftConfig>>,
@@ -428,6 +451,23 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn unseen_committed_suffix_disqualifies_a_witness_even_after_purge_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = RocksLogStore::new(RocksRaftStore::open(dir.path()).unwrap());
+        log.append_entries([entry(7)]).unwrap();
+        assert!(log.no_log_after(7).unwrap());
+        log.append_entries([entry(8)]).unwrap();
+        // It is too early to rely on the local commit index or state machine.
+        assert!(!log.no_log_after(7).unwrap());
+        log.save_committed(Some(entry(8).log_id)).await.unwrap();
+        log.purge(entry(8).log_id).await.unwrap();
+        assert!(!log.no_log_after(7).unwrap());
+        drop(log);
+        let reopened = RocksLogStore::new(RocksRaftStore::open(dir.path()).unwrap());
+        assert!(!reopened.no_log_after(7).unwrap());
+        assert!(reopened.no_log_after(8).unwrap());
+    }
     #[tokio::test]
     async fn malformed_consensus_data_latches_the_store_fail_closed() {
         let directory = tempfile::tempdir().expect("temporary RocksDB directory");

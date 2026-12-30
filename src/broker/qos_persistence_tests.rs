@@ -332,3 +332,117 @@ fn duplicate_pubrec_waits_for_the_first_transition_before_replying() {
     pubrel(&mut rx, id);
     pubrel(&mut rx, id);
 }
+
+#[test]
+fn bulk_unsubscribe_saves_one_session_revision_only_if_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = persistence(&dir);
+    let broker = Broker::with_persistence(1, 0, &config, None).unwrap();
+    let (_, _rx) = connect(&broker, false);
+    for topic in ["one", "two"] {
+        broker.subscribe(ID, topic, 0).unwrap();
+    }
+    let before = broker.inner.revision.load(Ordering::Relaxed);
+    assert_eq!(
+        broker
+            .admin_unsubscribe_batch(ID, ["one", "two", "one"])
+            .unwrap(),
+        Some(2)
+    );
+    assert_eq!(broker.inner.revision.load(Ordering::Relaxed), before + 1);
+    assert_eq!(
+        broker.admin_unsubscribe_batch(ID, ["one", "two"]).unwrap(),
+        Some(0)
+    );
+    assert_eq!(broker.inner.revision.load(Ordering::Relaxed), before + 1);
+}
+
+#[test]
+fn bulk_subscribe_commits_the_subscription_set_once_before_retained_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = persistence(&dir);
+    let broker = Broker::with_persistence(1, 0, &config, None).unwrap();
+    let (_, mut rx) = connect(&broker, false);
+    broker.publish(Publish {
+        retain: true,
+        ..publish(1, "state")
+    });
+    let before = broker.inner.revision.load(Ordering::Relaxed);
+    let opts = SubscriptionOptions {
+        qos: 1,
+        retain_handling: 1,
+        ..Default::default()
+    };
+    let items = [("state", opts), ("other", opts), ("state", opts)];
+    broker.admin_subscribe_batch(ID, items).unwrap().unwrap();
+    let packet_id = published(&mut rx, "state", false);
+    // One revision for all subscriptions, and a separate one for the inflight PUBLISH.
+    assert_eq!(broker.inner.revision.load(Ordering::Relaxed), before + 2);
+    broker.admin_subscribe_batch(ID, items).unwrap().unwrap();
+    assert_eq!(broker.inner.revision.load(Ordering::Relaxed), before + 2);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    drop(broker);
+    let record = saved(&config);
+    assert_eq!(record.subscriptions.len(), 2);
+    assert_eq!(record.inflight.len(), 1);
+    assert_eq!(record.inflight[0].publish.packet_id, Some(packet_id));
+}
+
+#[tokio::test]
+async fn a_pending_keepalive_update_cannot_cross_takeover_or_write_a_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = persistence(&dir);
+    let broker = Broker::with_persistence(1, 0, &config, None).unwrap();
+    let open = |interval| {
+        let (updates, rx) = mpsc::channel(1);
+        let (token, _) = broker.register_authorized_with_admin(
+            ID,
+            None,
+            ConnectionOptions {
+                clean_start: false,
+                expiry_interval: u32::MAX,
+                receive_maximum: 1,
+                will: None,
+                publisher_username: None,
+                publisher_peerhost: [127, 0, 0, 1].into(),
+            },
+            ClientRegistration {
+                proto_ver: None,
+                sender: mpsc::channel(1).0,
+                disconnect: mpsc::channel(1).0,
+                administrative_disconnect: mpsc::channel(1).0,
+                authorization: None,
+                keepalive: Some(LiveKeepalive { interval, updates }),
+            },
+        );
+        (token, rx)
+    };
+    let (old, mut old_rx) = open(30);
+    let (result, ()) = tokio::join!(broker.set_client_keepalive(ID, 7), async {
+        let pending = old_rx.recv().await.unwrap();
+        let (new, _new_rx) = open(60);
+        let revision = broker.inner.revision.load(Ordering::Relaxed);
+        pending
+            .reply
+            .send(broker.apply_client_keepalive(ID, old, pending.interval, "local"))
+            .unwrap();
+        assert_eq!(broker.get_client(ID, "local").unwrap().keepalive, Some(60));
+        assert_eq!(
+            broker
+                .apply_client_keepalive(ID, new, 9, "local")
+                .unwrap()
+                .keepalive,
+            Some(9)
+        );
+        assert_eq!(broker.inner.revision.load(Ordering::Relaxed), revision);
+    });
+    assert!(result.unwrap().is_none());
+    drop(broker);
+    let restored = Broker::with_persistence(1, 0, &config, None).unwrap();
+    let client = restored.get_client(ID, "local").unwrap();
+    assert!(!client.online);
+    assert!(client.keepalive.is_none());
+}
