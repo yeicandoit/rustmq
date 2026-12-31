@@ -185,6 +185,9 @@ heartbeat_interval_ms = 500
 election_timeout_min_ms = 1500
 election_timeout_max_ms = 3000
 snapshot_threshold = 10000
+# Entries already covered by a metadata snapshot to retain for log catch-up.
+# 0 allows immediate purge; lagging nodes may need to transfer a snapshot.
+snapshot_log_retention = 1000
 snapshot_max_chunk_bytes = 3145728
 max_rpc_frame_bytes = 16777216
 max_inflight_rpcs = 64
@@ -198,6 +201,8 @@ forward_partition_capacity = 32
 # a full ledger returns Unavailable rather than evicting a still-retryable result.
 # Size this for peak distinct forwards per second times 60, plus concurrent dispatches.
 forward_dedup_capacity = 65536
+# Enable only after all metadata writers enforce cutover seals and member revocation.
+partition_witnesses = false
 # Keep node_id stable across restarts. rpc_addr must be a reachable IP address;
 # hostnames and unspecified addresses such as 0.0.0.0 are rejected. The local entry
 # must match node_id and advertise_addr. All configured entries are desired voters.

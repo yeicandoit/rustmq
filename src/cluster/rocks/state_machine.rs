@@ -285,6 +285,11 @@ impl RocksStateMachine {
         drop(membership_cf);
         drop(snapshot_cf);
 
+        let state = RocksMachineState {
+            last_applied,
+            last_membership,
+            application,
+        };
         let (snapshot_index, current_snapshot) = match snapshot_record {
             Some(record) => {
                 if record.format_version != SNAPSHOT_FORMAT_VERSION {
@@ -295,7 +300,17 @@ impl RocksStateMachine {
                 }
                 let snapshot_state = decode_snapshot(&record.meta, &record.data)
                     .context("validate persisted RocksDB snapshot")?;
-                if last_applied < snapshot_state.last_applied {
+                let applied_index = last_applied.map(|id| id.index);
+                let snapshot_index = snapshot_state.last_applied.map(|id| id.index);
+                if applied_index == snapshot_index && state != snapshot_state {
+                    anyhow::bail!(
+                        "persisted state machine differs from snapshot {} at the same log index {:?}",
+                        record.meta.snapshot_id, applied_index
+                    );
+                }
+                // LogId orders by leader first. A higher term must not conceal
+                // a missing prefix when comparing against the snapshot.
+                if applied_index < snapshot_index || last_applied < snapshot_state.last_applied {
                     anyhow::bail!(
                         "persisted state machine is behind snapshot {}",
                         record.meta.snapshot_id
@@ -316,11 +331,7 @@ impl RocksStateMachine {
 
         Ok(Self {
             store,
-            state: RwLock::new(RocksMachineState {
-                last_applied,
-                last_membership,
-                application,
-            }),
+            state: RwLock::new(state),
             snapshot_index: AtomicU64::new(snapshot_index),
             current_snapshot: RwLock::new(current_snapshot),
         })
@@ -338,10 +349,53 @@ impl RocksStateMachine {
         }))
     }
 
+    /// Inspect the whole source/target fence at one applied state-machine boundary.
+    pub(crate) async fn export_epoch(
+        &self,
+        partition: u32,
+        migration_id: u64,
+        source: NodeId,
+        target: NodeId,
+    ) -> Result<u64> {
+        let state = self.state.read().await;
+        self.store.ensure_healthy()?;
+        let app = &state.application;
+        let migration = app
+            .partition_migrations
+            .get(&partition)
+            .context("partition has no migration")?;
+        use crate::cluster::MigrationPhase::{CatchUp, Sealing};
+        anyhow::ensure!(
+            migration.migration_id == migration_id && matches!(migration.phase, CatchUp | Sealing),
+            "migration is not open for export"
+        );
+        anyhow::ensure!(
+            migration.source.owner == source
+                && app.partition_assignments.get(&partition) == Some(&migration.source),
+            "export source assignment changed"
+        );
+        anyhow::ensure!(
+            migration.target_membership_intact && migration.target_replicas.contains(&target),
+            "invalid migration export target"
+        );
+        let membership = state.last_membership.membership();
+        anyhow::ensure!(
+            [source, target]
+                .iter()
+                .all(|id| membership.get_node(id).is_some())
+                && !app.member_removal.as_ref().is_some_and(
+                    |r| r.node_id == source || migration.target_replicas.contains(&r.node_id)
+                ),
+            "migration member absent or revoking"
+        );
+        Ok(migration.source.ownership_epoch)
+    }
     pub(crate) async fn witness_plan(
         &self,
         local: NodeId,
         partition: u32,
+        epoch: u64,
+        partition_witnesses: bool,
     ) -> Option<(LogId<NodeId>, Vec<NodeId>, usize)> {
         let state = self.state.read().await;
         let [voters] = state
@@ -353,7 +407,26 @@ impl RocksStateMachine {
             return None;
         };
         let a = state.application.partition_assignments.get(&partition)?;
-        if a.owner != local || !voters.contains(&local) {
+        if a.owner != local || a.ownership_epoch != epoch {
+            return None;
+        }
+        if partition_witnesses {
+            let membership = state.last_membership.membership();
+            let removing = state.application.member_removal.as_ref().map(|r| r.node_id);
+            let peers: Vec<_> = a
+                .replicas
+                .iter()
+                .copied()
+                .filter(|id| Some(*id) != removing && membership.get_node(id).is_some())
+                .collect();
+            let needed = a.replicas.len() / 2 + 1;
+            return (peers.contains(&local) && peers.len() >= needed).then_some((
+                state.last_applied?,
+                peers,
+                needed,
+            ));
+        }
+        if !voters.contains(&local) {
             return None;
         }
         let needed = (voters.len() / 2).max(a.replicas.len() / 2) + 1;
@@ -1112,6 +1185,63 @@ mod tests {
         state
     }
     #[tokio::test]
+    async fn export_denies_a_revoking_member_and_a_readmitted_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut machine) = open_rocks_storage(dir.path()).unwrap();
+        let (source, target) = (NodeId::new(1), NodeId::new(2));
+        let log = |i| LogId::new(openraft::CommittedLeaderId::new(1, source), i);
+        let mut state = catch_up_state();
+        state.last_membership = StoredMembership::new(Some(log(1)), membership(&[1, 2]));
+        *machine.state.write().await = state;
+        assert_eq!(machine.export_epoch(7, 2, source, target).await.unwrap(), 1);
+        let mut state = machine.state.write().await;
+        let result = apply(
+            &mut state,
+            "remove",
+            MetadataCommand::V5BeginRemoval {
+                node_id: target,
+                expected_membership: log(1),
+            },
+        );
+        assert!(matches!(result, MetadataResult::RemovalPrepared { .. }));
+        drop(state);
+        assert!(machine.export_epoch(7, 2, source, target).await.is_err());
+        for (index, members) in [(5, membership(&[1])), (6, membership(&[1, 2]))] {
+            machine
+                .apply([Entry {
+                    log_id: log(index),
+                    payload: EntryPayload::Membership(members),
+                }])
+                .await
+                .unwrap();
+            assert!(machine.export_epoch(7, 2, source, target).await.is_err());
+        }
+    }
+    #[tokio::test]
+    async fn singleton_partition_witness_requires_uniform_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, machine) = open_rocks_storage(dir.path()).unwrap();
+        let (one, two) = (NodeId::new(1), NodeId::new(2));
+        let prefix = LogId::new(openraft::CommittedLeaderId::new(1, one), 4);
+        let mut state = catch_up_state();
+        state.last_applied = Some(prefix);
+        *machine.state.write().await = state;
+        assert_eq!(machine.witness_plan(one, 7, 1, false).await, None);
+        assert_eq!(
+            machine.witness_plan(one, 7, 1, true).await,
+            Some((prefix, vec![one], 1))
+        );
+        assert_eq!(machine.witness_plan(one, 7, 2, true).await, None);
+        machine.state.write().await.last_membership = StoredMembership::new(
+            Some(prefix),
+            openraft::Membership::new(
+                vec![[one, two].into(), [two].into()],
+                BTreeSet::from([one, two]),
+            ),
+        );
+        assert_eq!(machine.witness_plan(one, 7, 1, true).await, None);
+    }
+    #[tokio::test]
     async fn removal_survives_restart_and_fences_dispatch_until_member_leaves() {
         use crate::cluster::types::MemberRemoval;
         let (one, two) = (NodeId::new(1), NodeId::new(2));
@@ -1382,6 +1512,63 @@ mod tests {
         assert!(error.to_string().contains("incomplete record set"));
     }
 
+    #[tokio::test]
+    async fn startup_cross_checks_snapshot_against_the_applied_prefix() {
+        let log = |term, index| {
+            LogId::new(
+                openraft::CommittedLeaderId::new(term, NodeId::new(1)),
+                index,
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut machine) = open_rocks_storage(dir.path()).unwrap();
+        machine
+            .apply([Entry {
+                log_id: log(1, 5),
+                payload: EntryPayload::Membership(membership(&[1, 2])),
+            }])
+            .await
+            .unwrap();
+        machine.build_snapshot().await.unwrap();
+        let base = machine.state.read().await.clone();
+        drop(machine);
+        let (_, machine) = open_rocks_storage(dir.path()).expect("matching snapshot and state");
+        drop(machine);
+
+        // Inject individually well-formed records, so physical checksums and
+        // snapshot decoding succeed; only the cross-record invariant can fail.
+        let store = RocksRaftStore::open(dir.path()).unwrap();
+        let writer = RocksStateMachine::open(store.clone()).unwrap();
+        let mut changed = base.clone();
+        changed.application.revision += 1;
+        writer.persist(&changed).unwrap();
+        let check = |reason: &str| {
+            let err = RocksStateMachine::open(store.clone())
+                .err()
+                .expect("inconsistent snapshot must prevent startup");
+            assert!(err.to_string().contains(reason), "{err:#}");
+        };
+        check("same log index");
+        changed = base.clone();
+        changed.last_membership = StoredMembership::new(Some(log(1, 5)), membership(&[1]));
+        writer.persist(&changed).unwrap();
+        check("same log index");
+        changed = base.clone();
+        changed.last_applied = Some(log(2, 5));
+        writer.persist(&changed).unwrap();
+        check("same log index");
+        changed.last_applied = Some(log(2, 4));
+        writer.persist(&changed).unwrap();
+        check("behind snapshot");
+
+        changed.last_applied = Some(log(2, 6));
+        changed.application.revision += 1;
+        writer.persist(&changed).unwrap();
+        drop(writer);
+        drop(store);
+        let (_, reopened) = open_rocks_storage(dir.path()).expect("an older snapshot is normal");
+        assert_eq!(*reopened.state.read().await, changed);
+    }
     #[tokio::test]
     async fn corrupted_serialized_state_fails_startup_before_raft_runs() {
         let directory = tempfile::tempdir().expect("temporary RocksDB directory");

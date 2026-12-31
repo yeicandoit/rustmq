@@ -190,14 +190,21 @@ impl RocksLogStore {
                 missing_column_family(CF_RAFT_LOG),
             )
         })?;
+        // Big-endian entry keys sort by index, before LAST_PURGED_KEY. Keep
+        // the first ID for the boundary check in this same iterator view.
+        let mut first = None;
+        let mut previous = None;
         for item in self.store.db().iterator_cf(&log_cf, IteratorMode::Start) {
             let (key, value) =
                 item.map_err(|error| self.store.fail("scan consensus log at startup", error))?;
             if key.as_ref() == LAST_PURGED_KEY {
-                rmp_serde::from_slice::<LogId<NodeId>>(&value).map_err(|error| {
+                let purged = rmp_serde::from_slice::<LogId<NodeId>>(&value).map_err(|error| {
                     self.store
                         .fail("decode last-purged log ID at startup", error)
                 })?;
+                if let Some(first) = first {
+                    self.validate_successor(purged, first)?;
+                }
             } else if let Some(index) = entry_index(&key) {
                 let entry: Entry<MetadataRaftConfig> = rmp_serde::from_slice(&value)
                     .map_err(|error| self.store.fail("decode consensus log at startup", error))?;
@@ -210,6 +217,12 @@ impl RocksLogStore {
                         ),
                     ));
                 }
+                if let Some(previous) = previous {
+                    self.validate_successor(previous, entry.log_id)?;
+                } else {
+                    first = Some(entry.log_id);
+                }
+                previous = Some(entry.log_id);
             } else {
                 return Err(self.store.fail(
                     "validate consensus log at startup",
@@ -225,6 +238,21 @@ impl RocksLogStore {
         Ok(())
     }
 
+    fn validate_successor(&self, previous: LogId<NodeId>, next: LogId<NodeId>) -> io::Result<()> {
+        if previous.index.checked_add(1) != Some(next.index) {
+            return Err(self.store.fail(
+                "validate consensus log at startup",
+                format!("nonconsecutive log indexes: {previous} followed by {next}"),
+            ));
+        }
+        if previous.leader_id.term > next.leader_id.term {
+            return Err(self.store.fail(
+                "validate consensus log at startup",
+                format!("leader term decreased: {previous} followed by {next}"),
+            ));
+        }
+        Ok(())
+    }
     fn validate_singleton_column_family(
         &self,
         column_family: &str,
@@ -451,6 +479,51 @@ mod tests {
         }
     }
 
+    // Seed durable IDs directly so the same startup path sees both plausible
+    // stores and states (e.g. an overlapping purge) that purge() cannot write.
+    fn validate_fixture(purged: Option<(u64, u64)>, retained: &[(u64, u64)]) -> io::Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let log = RocksLogStore::new(RocksRaftStore::open(dir.path()).unwrap());
+        let id = |(term, index)| LogId::new(CommittedLeaderId::new(term, NodeId::new(1)), index);
+        if let Some(purged) = purged {
+            log.write_value(CF_RAFT_LOG, LAST_PURGED_KEY, &id(purged))
+                .unwrap();
+        }
+        log.append_entries(retained.iter().map(|&pair| Entry {
+            log_id: id(pair),
+            payload: EntryPayload::Blank,
+        }))
+        .unwrap();
+        log.validate()
+    }
+    #[test]
+    fn startup_rejects_holes_between_retained_entries() {
+        let err = validate_fixture(None, &[(1, 7), (1, 8), (2, 10)]).unwrap_err();
+        assert!(err.to_string().contains("nonconsecutive log indexes"));
+    }
+    #[test]
+    fn startup_rejects_gaps_and_overlap_at_purge_boundary() {
+        for first in [6, 7, 9] {
+            let err = validate_fixture(Some((2, 7)), &[(2, first)]).unwrap_err();
+            assert!(err.to_string().contains("nonconsecutive log indexes"));
+        }
+    }
+    #[test]
+    fn startup_rejects_decreasing_terms_within_log_and_after_purge() {
+        for err in [
+            validate_fixture(None, &[(2, 8), (4, 9), (3, 10)]).unwrap_err(),
+            validate_fixture(Some((4, 8)), &[(3, 9)]).unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("leader term decreased"));
+        }
+    }
+    #[test]
+    fn startup_accepts_empty_fully_purged_and_contiguous_logs() {
+        validate_fixture(None, &[]).unwrap();
+        validate_fixture(Some((3, u64::MAX)), &[]).unwrap();
+        validate_fixture(None, &[(1, 7), (1, 8), (4, 9)]).unwrap();
+        validate_fixture(Some((2, 7)), &[(2, 8), (4, 9)]).unwrap();
+    }
     #[tokio::test]
     async fn unseen_committed_suffix_disqualifies_a_witness_even_after_purge_and_restart() {
         let dir = tempfile::tempdir().unwrap();

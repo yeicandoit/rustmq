@@ -790,7 +790,14 @@ async fn restart_rejects_committed_address_change_without_remove_and_readd() {
     );
 }
 
-async fn three_node_cluster() -> (tempfile::TempDir, [ClusterConfig; 3], [ClusterRuntime; 3]) {
+async fn three_node_cluster(
+    partition_witnesses: bool,
+) -> (tempfile::TempDir, [ClusterConfig; 3], [ClusterRuntime; 3]) {
+    let (dir, configs) = three_node_configs(partition_witnesses);
+    let nodes = start_three(&configs).await;
+    (dir, configs, nodes)
+}
+fn three_node_configs(partition_witnesses: bool) -> (tempfile::TempDir, [ClusterConfig; 3]) {
     let names = ["node-1", "node-2", "node-3"];
     let (dir, ca, ids) = identities(names);
     let members = [0, 1, 2].map(|i| Member {
@@ -800,7 +807,7 @@ async fn three_node_cluster() -> (tempfile::TempDir, [ClusterConfig; 3], [Cluste
         certificate_sha256: ids[i].certificate_sha256.clone(),
     });
     let configs = [0, 1, 2].map(|i| {
-        cluster_config(
+        let mut config = cluster_config(
             members[i].node_id,
             i == 0,
             members[i].rpc_addr,
@@ -808,10 +815,11 @@ async fn three_node_cluster() -> (tempfile::TempDir, [ClusterConfig; 3], [Cluste
             &ids[i],
             ca.clone(),
             &members,
-        )
+        );
+        config.partition_witnesses = partition_witnesses;
+        config
     });
-    let nodes = start_three(&configs).await;
-    (dir, configs, nodes)
+    (dir, configs)
 }
 async fn start_three(configs: &[ClusterConfig; 3]) -> [ClusterRuntime; 3] {
     let (a, b, c) = tokio::join!(
@@ -822,8 +830,92 @@ async fn start_three(configs: &[ClusterConfig; 3]) -> [ClusterRuntime; 3] {
     [a, b, c].map(|node| node.unwrap().unwrap())
 }
 #[tokio::test]
+async fn rolling_restart_commits_with_one_voter_offline_and_rejoins_at_committed_index() {
+    let (_dir, configs, nodes) = three_node_cluster(false).await;
+    let initial_leader = nodes[0].group().local_status().leader.unwrap().get() as usize - 1;
+    let mut nodes = nodes.map(Some);
+    let mut revision = 0;
+    let key = "rolling/progress";
+    let wait = Duration::from_secs(5);
+    for (step, offline) in [
+        (initial_leader + 1) % 3,
+        initial_leader,
+        (initial_leader + 2) % 3,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        nodes[offline].take().unwrap().shutdown().await.unwrap();
+        // A follower can still report the departed leader until its election timeout.
+        let leader = tokio::time::timeout(wait, async {
+            loop {
+                for node in nodes.iter().flatten() {
+                    let status = node.group().local_status();
+                    if status.leader == Some(status.node_id)
+                        && node.group().get_linearizable(key).await.is_ok()
+                    {
+                        return node;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("remaining voters must establish leadership");
+        let value = vec![step as u8];
+        let result = leader
+            .group()
+            .write(MetadataRequest {
+                request_id: format!("rolling-{step}"),
+                command: MetadataCommand::V1(MetadataCommandV1::Put {
+                    key: key.into(),
+                    value: value.clone(),
+                    expected_revision: Some(revision),
+                }),
+            })
+            .await
+            .unwrap()
+            .result;
+        let MetadataResult::Applied {
+            revision: next,
+            previous_value,
+        } = result
+        else {
+            panic!("remaining voters did not commit update: {result:?}");
+        };
+        assert_eq!(previous_value, step.checked_sub(1).map(|i| vec![i as u8]));
+        assert!(next > revision);
+        revision = next;
+        assert_eq!(
+            leader
+                .group()
+                .get_linearizable(key)
+                .await
+                .unwrap()
+                .unwrap()
+                .value,
+            value
+        );
+        let committed = leader.group().local_status().last_applied.unwrap().index;
+        let restarted = ClusterRuntime::start(&configs[offline])
+            .await
+            .unwrap()
+            .unwrap();
+        restarted
+            .group()
+            .wait(Some(wait))
+            .applied_index_at_least(Some(committed), "rejoined voter applied offline update")
+            .await
+            .unwrap();
+        nodes[offline] = Some(restarted);
+    }
+    for node in nodes.into_iter().flatten() {
+        node.shutdown().await.unwrap();
+    }
+}
+#[tokio::test]
 async fn two_followers_confirm_a_forward_without_the_metadata_leader() {
-    let (_dir, _configs, mut nodes) = three_node_cluster().await;
+    let (_dir, _configs, mut nodes) = three_node_cluster(false).await;
     for n in &mut nodes {
         n.bind_forwarding(Broker::new(), 1024).await.unwrap();
     }
@@ -872,8 +964,65 @@ async fn two_followers_confirm_a_forward_without_the_metadata_leader() {
 }
 
 #[tokio::test]
+async fn learner_replicas_confirm_after_losing_all_metadata_voters() {
+    let (_dir, _, mut nodes) = three_node_cluster(true).await;
+    for node in &mut nodes {
+        node.bind_forwarding(Broker::new(), 1024).await.unwrap();
+    }
+    let leader_id = nodes[0].group().local_status().leader.unwrap();
+    let mut nodes = Vec::from(nodes);
+    let sender = nodes.remove(leader_id.get() as usize - 1);
+    let owner = nodes.pop().unwrap();
+    let witness = nodes.pop().unwrap();
+    let owner_id = owner.group().local_status().node_id;
+    let group = sender.group();
+    let wait = Duration::from_secs(5);
+    group.set_voters([leader_id].into(), wait).await.unwrap();
+    let reply = group
+        .write(MetadataRequest {
+            request_id: "learners-only".into(),
+            command: MetadataCommand::V2(MetadataCommandV2::AssignPartition {
+                partition_id: 7,
+                owner: owner_id,
+                replicas: [owner_id, witness.group().local_status().node_id].into(),
+                expected_epoch: Some(0),
+            }),
+        })
+        .await
+        .unwrap();
+    let MetadataResult::PartitionAssigned { assignment, .. } = reply.result else {
+        panic!("expected placement")
+    };
+    for node in [&owner, &witness] {
+        node.group()
+            .wait(Some(wait))
+            .applied_index_at_least(
+                group.local_status().last_log_index,
+                "learner applied placement",
+            )
+            .await
+            .unwrap();
+    }
+    // Stop Raft only: the source still has an authenticated data connection to the owner.
+    group.shutdown().await.unwrap();
+    let publish = forward_publish(assignment.ownership_epoch, 72, "publisher", "forward/one-3");
+    let first = sender.forward(owner_id, &publish).await.unwrap();
+    assert!(matches!(first.status, ForwardStatus::Accepted { .. }));
+    assert_eq!(sender.forward(owner_id, &publish).await.unwrap(), first);
+    assert_eq!(owner.forward_witness_rounds(), 2);
+    witness.group().shutdown().await.unwrap();
+    assert_eq!(
+        sender.forward(owner_id, &publish).await.unwrap().status,
+        ForwardStatus::Unavailable
+    );
+    assert_eq!(owner.forward_witness_rounds(), 2);
+    for node in [owner, witness, sender] {
+        node.shutdown().await.unwrap();
+    }
+}
+#[tokio::test]
 async fn sealed_follower_requires_live_confirmation_before_rpc_cutover() {
-    let (_dir, configs, nodes) = three_node_cluster().await;
+    let (_dir, configs, nodes) = three_node_cluster(true).await;
     let leader_id = nodes[0].group().local_status().leader.unwrap();
     let mut nodes = Vec::from(nodes);
     let mut leader = nodes.remove(leader_id.get() as usize - 1);
@@ -1059,7 +1208,7 @@ async fn sealed_follower_requires_live_confirmation_before_rpc_cutover() {
 
 #[tokio::test]
 async fn member_removal_waits_for_offline_owner_and_fences_forwards() {
-    let (_dir, configs, nodes) = three_node_cluster().await;
+    let (_dir, configs, nodes) = three_node_cluster(true).await;
     let leader_id = nodes[0].group().local_status().leader.unwrap();
     let mut nodes = Vec::from(nodes);
     let mut leader = nodes.remove(leader_id.get() as usize - 1);
@@ -1223,7 +1372,7 @@ fn full_restart_resumes_pending_removal_without_promoting_the_learner() {
             .unwrap()
     };
     let (_dir, cfg, id, pending) = runtime().block_on(async {
-        let (_dir, cfg, nodes) = three_node_cluster().await;
+        let (_dir, cfg, nodes) = three_node_cluster(true).await;
         let leader_id = nodes[0].group().local_status().leader.unwrap();
         let mut nodes = Vec::from(nodes);
         let leader = nodes.remove(leader_id.get() as usize - 1);
@@ -1292,4 +1441,458 @@ fn full_restart_resumes_pending_removal_without_promoting_the_learner() {
             n.shutdown().await.unwrap();
         }
     });
+}
+
+#[tokio::test]
+async fn migration_export_binds_chunks_to_one_capture_and_stops_after_replan() {
+    let (dir, configs, nodes) = three_node_cluster(true).await;
+    let leader_id = nodes[0].group().local_status().leader.unwrap();
+    let mut nodes = Vec::from(nodes);
+    let mut leader = nodes.remove(leader_id.get() as usize - 1);
+    let mut source = nodes.pop().unwrap();
+    let mut target = nodes.pop().unwrap();
+    let source_id = source.group().local_status().node_id;
+    let target_id = target.group().local_status().node_id;
+    let target_broker = Broker::with_persistence(
+        32,
+        128,
+        &rustmq::config::PersistenceConfig {
+            enabled: true,
+            path: dir.path().join("target-live.redb"),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    target
+        .bind_forwarding(target_broker.clone(), 1024)
+        .await
+        .unwrap();
+    let source_broker = Broker::with_persistence(
+        32,
+        128,
+        &rustmq::config::PersistenceConfig {
+            enabled: true,
+            path: dir.path().join("source.redb"),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    source.bind_forwarding(source_broker, 1024).await.unwrap();
+    leader.bind_forwarding(Broker::new(), 1024).await.unwrap();
+    let group = leader.group();
+    let write = async |id: &str, command| {
+        group
+            .write(MetadataRequest {
+                request_id: id.into(),
+                command: MetadataCommand::V2(command),
+            })
+            .await
+            .unwrap()
+            .result
+    };
+    let MetadataResult::PartitionAssigned { assignment, .. } = write(
+        "place",
+        MetadataCommandV2::AssignPartition {
+            partition_id: 7,
+            owner: source_id,
+            replicas: [source_id].into(),
+            expected_epoch: Some(0),
+        },
+    )
+    .await
+    else {
+        panic!("expected assignment")
+    };
+    let epoch = assignment.ownership_epoch;
+    let plan = async |id: &str| {
+        let MetadataResult::MigrationUpdated { migration } = write(
+            id,
+            MetadataCommandV2::PlanPartition {
+                partition_id: 7,
+                owner: target_id,
+                replicas: [target_id].into(),
+                expected_epoch: Some(epoch),
+            },
+        )
+        .await
+        else {
+            panic!("expected plan")
+        };
+        migration.migration_id
+    };
+    let advance = async |id: &str, migration_id, phase| {
+        assert!(
+            matches!(write(id, MetadataCommandV2::AdvanceMigration { partition_id: 7, migration_id, phase }).await, MetadataResult::MigrationUpdated { migration } if migration.phase == phase)
+        );
+    };
+    let publish = async |id| {
+        assert!(matches!(
+            leader
+                .forward(
+                    source_id,
+                    &forward_publish(epoch, id, "sender", "forward/one-3")
+                )
+                .await
+                .unwrap()
+                .status,
+            ForwardStatus::Accepted { .. }
+        ));
+    };
+    let first = plan("move").await;
+    assert!(source
+        .open_migration_export(7, first, target_id)
+        .await
+        .is_err());
+    advance("catch", first, MigrationPhase::CatchUp).await;
+    assert!(source
+        .open_migration_export(7, first, leader_id)
+        .await
+        .is_err());
+    assert!(leader
+        .open_migration_export(7, first, target_id)
+        .await
+        .is_err());
+    publish(1).await;
+    let mut stream = source
+        .open_migration_export(7, first, target_id)
+        .await
+        .unwrap();
+    let begin = stream.next_chunk().await.unwrap().unwrap();
+    assert_eq!(begin.sequence, 0);
+    let id = begin.stream;
+    assert_eq!(
+        (
+            id.partition,
+            id.migration_id,
+            id.source,
+            id.source_epoch,
+            id.target
+        ),
+        (7, first, source_id, epoch, target_id)
+    );
+    publish(2).await;
+    for (sequence, expected) in [
+        "put_retained",
+        "snapshot_end",
+        "transaction_begin",
+        "put_retained",
+        "transaction_end",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let chunk = stream.next_chunk().await.unwrap().unwrap();
+        assert_eq!(chunk.stream, id);
+        assert_eq!(chunk.sequence, sequence as u64 + 1);
+        let frame: serde_json::Value = serde_json::from_slice(&chunk.bytes).unwrap();
+        assert_eq!(frame["type"], expected);
+    }
+    assert!(stream.next_chunk().await.unwrap().is_none());
+    advance("seal", first, MigrationPhase::Sealing).await;
+    assert!(stream.next_chunk().await.unwrap().is_none());
+    let source_client = ClusterNetworkFactory::new(&configs[source_id.get() as usize - 1]).unwrap();
+    // The target validates each chunk even when sent directly, bypassing the source export API.
+    let mut raw = source_client.open_migration_push(id).await.unwrap();
+    advance("abort", first, MigrationPhase::Aborted).await;
+    assert!(raw.send(0, b"{\"type\":\"snapshot_begin\",\"version\":1,\"format\":\"rustmq.partition\",\"partition\":7}\n").await.is_err());
+    let second = plan("replan").await;
+    advance("catch-again", second, MigrationPhase::CatchUp).await;
+    assert_ne!(first, second);
+    assert!(stream.next_chunk().await.is_err());
+    assert!(source
+        .open_migration_export(7, first, target_id)
+        .await
+        .is_err());
+    use rustmq::cluster::runtime::{MigrationStreamId, TransferProgress};
+    let leader_client = ClusterNetworkFactory::new(&configs[leader_id.get() as usize - 1]).unwrap();
+    let second_id = MigrationStreamId {
+        migration_id: second,
+        capture_id: [0; 16],
+        ..id
+    };
+    let wrong_owner = leader_client
+        .open_migration_push(MigrationStreamId {
+            source: leader_id,
+            ..second_id
+        })
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        wrong_owner
+            .to_string()
+            .contains("source assignment changed"),
+        "{wrong_owner:#}"
+    );
+    let wrong_epoch = source_client
+        .open_migration_push(MigrationStreamId {
+            source_epoch: epoch + 1,
+            ..second_id
+        })
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        wrong_epoch
+            .to_string()
+            .contains("stale migration source epoch"),
+        "{wrong_epoch:#}"
+    );
+    let mut transfer = source
+        .open_migration_transfer(7, second, target_id)
+        .await
+        .unwrap();
+    let installed = transfer.stream();
+    for (seq, pos) in [None, None, Some(0)].into_iter().enumerate() {
+        assert_eq!(
+            transfer.send_next().await.unwrap(),
+            TransferProgress::Chunk {
+                sequence: seq as u64,
+                replica_position: pos
+            }
+        );
+    }
+    publish(3).await;
+    for (seq, pos) in [None, None, Some(1)].into_iter().enumerate() {
+        assert_eq!(
+            transfer.send_next().await.unwrap(),
+            TransferProgress::Chunk {
+                sequence: 3 + seq as u64,
+                replica_position: pos
+            }
+        );
+    }
+    assert_eq!(transfer.send_next().await.unwrap(), TransferProgress::Idle);
+    assert!(target_broker.get_retained("forward/one-3").is_none());
+    drop(transfer);
+    assert_eq!(target.replica_capture_position(installed).await.unwrap(), 1);
+    assert!(source.replica_capture_position(installed).await.is_err());
+    // A fresh target runtime must recover from the quarantine DB, not its transport ACK.
+    target.shutdown().await.unwrap();
+    let mut target = ClusterRuntime::start(&configs[target_id.get() as usize - 1])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(target.replica_capture_position(installed).await.is_err());
+    target
+        .bind_forwarding(target_broker.clone(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(target.replica_capture_position(installed).await.unwrap(), 1);
+    assert!(target_broker.get_retained("forward/one-3").is_none());
+    assert_eq!(
+        target
+            .replica_capture_positions(7, second, source_id, epoch)
+            .await
+            .unwrap(),
+        [(installed, 1)]
+    );
+    assert!(target
+        .replica_capture_positions(7, second, source_id, epoch + 1)
+        .await
+        .is_err());
+    let mut fresh = source
+        .open_migration_export(7, second, target_id)
+        .await
+        .unwrap();
+    let resumed = fresh.next_chunk().await.unwrap().unwrap();
+    assert_eq!((resumed.stream.migration_id, resumed.sequence), (second, 0));
+    assert_ne!(resumed.stream.capture_id, id.capture_id);
+    assert!(target
+        .replica_capture_position(resumed.stream)
+        .await
+        .is_err());
+    let stale = target.replica_capture_position(id).await.unwrap_err();
+    assert!(
+        stale
+            .to_string()
+            .contains("migration is not open for export"),
+        "{stale:#}"
+    );
+    leader.group().shutdown().await.unwrap();
+    // One surviving voter must not obtain a new export barrier by itself.
+    target.group().shutdown().await.unwrap();
+    assert!(fresh.next_chunk().await.is_err());
+    drop(fresh);
+    drop(stream);
+    for node in [source, target, leader] {
+        node.shutdown().await.unwrap();
+    }
+    // Reopen the isolated image after shutdown. The incomplete raw capture was discarded.
+    let root = configs[target_id.get() as usize - 1]
+        .data_dir
+        .join("business-replicas-v1");
+    let images: Vec<_> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(images.len(), 1);
+    assert!(images[0]
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .ends_with(&format!(
+            "{:032x}",
+            u128::from_be_bytes(installed.capture_id)
+        )));
+    let db = redb::Database::open(images[0].join("replica.redb")).unwrap();
+    let tx = db.begin_read().unwrap();
+    let meta = tx
+        .open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))
+        .unwrap();
+    assert_eq!(meta.get("replica/position").unwrap().unwrap().value(), b"1");
+    let retained = tx
+        .open_table(redb::TableDefinition::<&str, &[u8]>::new("retained"))
+        .unwrap();
+    let record: rustmq::persistence::PersistentRetained =
+        serde_json::from_slice(retained.get("forward/one-3").unwrap().unwrap().value()).unwrap();
+    assert_eq!(record.publish.payload, vec![3; 8]);
+}
+
+#[tokio::test]
+async fn metadata_write_waits_for_quorum_and_retry_preserves_its_revision() {
+    let (_dir, configs, nodes) = three_node_cluster(false).await;
+    let leader_id = nodes[0].group().local_status().leader.unwrap();
+    let mut nodes = Vec::from(nodes);
+    let leader = nodes.remove(leader_id.get() as usize - 1);
+    let returning = nodes.pop().unwrap();
+    let cfg = &configs[returning.group().local_status().node_id.get() as usize - 1];
+    let group = leader.group();
+    let key = "quorum/retry";
+    let put = |id: &str, expected, value| MetadataRequest {
+        request_id: id.into(),
+        command: MetadataCommand::V1(MetadataCommandV1::Put {
+            key: key.into(),
+            value: vec![value],
+            expected_revision: Some(expected),
+        }),
+    };
+    let wait = Duration::from_secs(5);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let MetadataResult::Applied { revision: base, .. } = group.write(put("quorum-base", 0, 1)).await.unwrap().result else { panic!("baseline write was not applied") };
+        let (one, two) = tokio::join!(returning.shutdown(), nodes.pop().unwrap().shutdown());
+        one.unwrap();
+        two.unwrap();
+        let before = group.local_status().last_log_index.unwrap();
+        let update = put("quorum-update", base, 2);
+        // Drive the proposal until the leader actually appends it. A timeout
+        // before submission would not demonstrate the quorum boundary.
+        let pending = group.write(update.clone());
+        tokio::pin!(pending);
+        let observe = group.wait(Some(wait));
+        tokio::select! {
+            result = &mut pending => panic!("write completed before majority recovery: {result:?}"),
+            seen = observe.log_index_at_least(Some(before + 1), "isolated leader appended proposal") => { seen.unwrap(); }
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(cfg.election_timeout_max_ms * 2), &mut pending).await.is_err());
+        assert!(group.local_status().last_applied.unwrap().index <= before);
+        let peer = ClusterRuntime::start(cfg).await.unwrap().unwrap();
+        let receipt = pending.await.unwrap();
+        assert_eq!(receipt.result, MetadataResult::Applied { revision: base + 1, previous_value: Some(vec![1]) });
+        assert_eq!(group.write(update).await.unwrap(), receipt);
+        let value = group.get_linearizable(key).await.unwrap().unwrap();
+        assert_eq!((value.revision, value.value), (base + 1, vec![2]));
+        assert!(matches!(group.write(put("quorum-next", base + 1, 3)).await.unwrap().result, MetadataResult::Applied { revision, .. } if revision == base + 2));
+        peer.shutdown().await.unwrap();
+    }).await.expect("quorum recovery timed out");
+    leader.shutdown().await.unwrap();
+}
+#[tokio::test]
+async fn offline_voter_installs_snapshot_after_leader_purges_its_missing_write() {
+    use rustmq::cluster::{open_rocks_storage, MetadataStateReader, MetadataValue};
+    let (_dir, mut configs) = three_node_configs(false);
+    for cfg in &mut configs {
+        cfg.snapshot_log_retention = 0;
+    }
+    let wait = Duration::from_secs(5);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut nodes = Vec::from(start_three(&configs).await);
+        let id = nodes[0].group().local_status().leader.unwrap();
+        let primary = nodes.remove(id.get() as usize - 1);
+        let leader = primary.group();
+        let third = nodes.pop().unwrap();
+        let second = nodes.pop().unwrap();
+        let lagging = &configs[third.group().local_status().node_id.get() as usize - 1];
+        assert_eq!(
+            leader
+                .members_linearizable()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|m| m.voter)
+                .count(),
+            3
+        );
+        let before = leader.local_status().last_log_index.unwrap();
+        third
+            .group()
+            .wait(Some(wait))
+            .applied_index_at_least(Some(before), "voter caught up before outage")
+            .await
+            .unwrap();
+        assert!(third.group().local_status().snapshot.is_none());
+        third.shutdown().await.unwrap();
+
+        let key = "snapshot/offline-voter";
+        let value = b"written while offline";
+        let result = leader
+            .write(MetadataRequest {
+                request_id: "offline-voter-write".into(),
+                command: MetadataCommand::V1(MetadataCommandV1::Put {
+                    key: key.into(),
+                    value: value.to_vec(),
+                    expected_revision: Some(0),
+                }),
+            })
+            .await
+            .unwrap()
+            .result;
+        let MetadataResult::Applied { revision, .. } = result else {
+            panic!("write failed: {result:?}")
+        };
+        let at = leader
+            .wait(Some(wait))
+            .applied_index_at_least(Some(before + 1), "offline write applied")
+            .await
+            .unwrap()
+            .last_applied
+            .unwrap();
+        leader.trigger_snapshot().await.unwrap();
+        leader
+            .wait(Some(wait))
+            .snapshot(at, "leader snapshot includes offline write")
+            .await
+            .unwrap();
+        leader
+            .wait(Some(wait))
+            .purged(Some(at), "missing write no longer available for log replay")
+            .await
+            .unwrap();
+
+        let restarted = ClusterRuntime::start(lagging).await.unwrap().unwrap();
+        let metrics = restarted
+            .group()
+            .wait(Some(wait))
+            .snapshot(at, "restarted voter installed leader snapshot")
+            .await
+            .unwrap();
+        // Not enough entries exist for this voter's LogsSinceLast policy to build one.
+        assert!(metrics.last_log_index.unwrap() + 1 < lagging.snapshot_threshold);
+        restarted.shutdown().await.unwrap();
+        let (_log, state) = open_rocks_storage(&lagging.data_dir).unwrap();
+        assert_eq!(
+            state.get(key).await.unwrap(),
+            Some(MetadataValue {
+                revision,
+                value: value.to_vec()
+            })
+        );
+        second.shutdown().await.unwrap();
+        primary.shutdown().await.unwrap();
+    })
+    .await
+    .expect("three-voter snapshot recovery must finish");
 }

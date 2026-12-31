@@ -423,6 +423,9 @@ impl Broker {
         )
     }
 
+    pub(crate) fn durable_store(&self) -> Arc<dyn DurableStore> {
+        self.inner.store.clone()
+    }
     pub fn open(config: &Config) -> Result<Self> {
         let authorization = AuthorizationEngine::compile(&config.authorization)
             .context("compile authorization for persistence recovery")?;

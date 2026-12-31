@@ -41,8 +41,11 @@ use super::{
     MetadataNode, MetadataRaft, MetadataRaftConfig, MetadataRequest, MetadataResponse, NodeId,
 };
 
+mod migration;
+pub use migration::{MigrationFuture, MigrationPush, MigrationReceiver, MigrationSession};
+
 pub const CLUSTER_RPC_PROTOCOL_MIN: u16 = 1;
-pub const CLUSTER_RPC_PROTOCOL_MAX: u16 = 4;
+pub const CLUSTER_RPC_PROTOCOL_MAX: u16 = 6;
 const CLUSTER_RPC_ALPN: &[u8] = b"rustmq-cluster/1";
 const HANDSHAKE_FRAME_LIMIT: usize = 64 * 1024;
 
@@ -52,11 +55,30 @@ struct StaticPeer {
     certificate_sha256: [u8; 32],
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+enum ConnectionMode {
+    #[default]
+    Rpc,
+    MigrationPush,
+}
+impl ConnectionMode {
+    fn is_rpc(&self) -> bool {
+        *self == Self::Rpc
+    }
+    fn min_version(self) -> u16 {
+        match self {
+            Self::Rpc => CLUSTER_RPC_PROTOCOL_MIN,
+            Self::MigrationPush => 6,
+        }
+    }
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct ProtocolHello {
     min_version: u16,
     max_version: u16,
     node_id: NodeId,
+    #[serde(default, skip_serializing_if = "ConnectionMode::is_rpc")]
+    mode: ConnectionMode,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -82,6 +104,7 @@ enum RpcRequest {
         node_id: NodeId,
         generation: u64,
     },
+    WitnessPartitionPrefix(openraft::LogId<NodeId>),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -97,6 +120,7 @@ enum RpcResponse {
     WitnessPrefix(bool),
     ConfirmSeal(bool),
     ConfirmRemoval(bool),
+    WitnessPartitionPrefix(bool),
 }
 
 #[derive(Clone)]
@@ -214,7 +238,16 @@ impl ClusterNetworkFactory {
         &self,
         target: NodeId,
         prefix: openraft::LogId<NodeId>,
+        partition_witnesses: bool,
     ) -> bool {
+        if partition_witnesses {
+            return matches!(
+                self.client
+                    .request(target, RpcRequest::WitnessPartitionPrefix(prefix))
+                    .await,
+                Ok(RpcResponse::WitnessPartitionPrefix(true))
+            );
+        }
         matches!(
             self.client
                 .request(target, RpcRequest::WitnessPrefix(prefix))
@@ -401,8 +434,12 @@ impl ClusterRpcClient {
                 // barrier (or any other RPC) must not leave a half-read reply in the pool.
                 let (mut stream, version) = match guard.take() {
                     Some(stream) => stream,
-                    None => self.connect(target, peer).await?,
+                    None => self.connect(target, peer, ConnectionMode::Rpc).await?,
                 };
+                if version < 5 && matches!(&request, RpcRequest::WitnessPartitionPrefix(_)) {
+                    *guard = Some((stream, version));
+                    return Ok(RpcResponse::WitnessPartitionPrefix(false));
+                }
                 if version < 4 && matches!(&request, RpcRequest::ConfirmRemoval { .. }) {
                     *guard = Some((stream, version));
                     return Ok(RpcResponse::ProtocolError(
@@ -446,7 +483,12 @@ impl ClusterRpcClient {
             .context("cluster RPC concurrency limiter closed")
     }
 
-    async fn connect(&self, target: NodeId, peer: StaticPeer) -> Result<VersionedStream> {
+    async fn connect(
+        &self,
+        target: NodeId,
+        peer: StaticPeer,
+        mode: ConnectionMode,
+    ) -> Result<VersionedStream> {
         let address = peer.address;
         let tcp = timeout(self.connect_timeout, TcpStream::connect(address))
             .await
@@ -470,7 +512,8 @@ impl ClusterRpcClient {
         write_frame(
             &mut tls,
             &ProtocolHello {
-                min_version: CLUSTER_RPC_PROTOCOL_MIN,
+                mode,
+                min_version: mode.min_version(),
                 max_version: CLUSTER_RPC_PROTOCOL_MAX,
                 node_id: self.node_id,
             },
@@ -487,9 +530,7 @@ impl ClusterRpcClient {
                 welcome.node_id
             );
         }
-        if !(CLUSTER_RPC_PROTOCOL_MIN..=CLUSTER_RPC_PROTOCOL_MAX)
-            .contains(&welcome.selected_version)
-        {
+        if !(mode.min_version()..=CLUSTER_RPC_PROTOCOL_MAX).contains(&welcome.selected_version) {
             bail!(
                 "cluster node {target} selected unsupported protocol version {}",
                 welcome.selected_version
@@ -530,12 +571,13 @@ pub async fn spawn_cluster_rpc_server(
     config: &ClusterConfig,
     raft: MetadataRaft,
 ) -> Result<ClusterRpcServer> {
-    spawn_rpc_with_witness(config, raft, None).await
+    spawn_rpc_with_migration_receiver(config, raft, None, None).await
 }
-pub(super) async fn spawn_rpc_with_witness(
+pub(super) async fn spawn_rpc_with_migration_receiver(
     config: &ClusterConfig,
     raft: MetadataRaft,
     group: Option<Arc<super::MetadataGroup<super::RocksStateMachine>>>,
+    receiver: Option<Arc<dyn MigrationReceiver>>,
 ) -> Result<ClusterRpcServer> {
     config.validate()?;
     let acceptor = load_tls_acceptor(config)?;
@@ -557,7 +599,19 @@ pub(super) async fn spawn_rpc_with_witness(
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     let frame_limit = config.max_rpc_frame_bytes;
-    let connection_limit = Arc::new(Semaphore::new(config.max_inflight_rpcs));
+    let handshake_limit = Arc::new(Semaphore::new(config.max_inflight_rpcs));
+    let server = Arc::new(ServerContext {
+        acceptor,
+        local_node_id,
+        members,
+        raft,
+        frame_limit,
+        group,
+        receiver,
+        budget: Duration::from_millis(config.rpc_timeout_ms),
+        rpc_limit: Semaphore::new(config.max_inflight_rpcs),
+        push_limit: Semaphore::new(config.max_inflight_rpcs),
+    });
     let (shutdown, mut shutdown_rx) = watch::channel(false);
 
     let task = tokio::spawn(async move {
@@ -571,30 +625,16 @@ pub(super) async fn spawn_rpc_with_witness(
                 }
                 accepted = listener.accept() => {
                     let (stream, peer_addr) = accepted.context("accept cluster RPC connection")?;
-                    let permit = match Arc::clone(&connection_limit).try_acquire_owned() {
+                    let permit = match Arc::clone(&handshake_limit).try_acquire_owned() {
                         Ok(permit) => permit,
                         Err(_) => {
                             tracing::warn!(%peer_addr, "rejecting cluster RPC connection at concurrency limit");
                             continue;
                         }
                     };
-                    let acceptor = acceptor.clone();
-                    let raft = raft.clone();
-                    let members = members.clone();
-                    let group = group.clone();
+                    let server = server.clone();
                     connections.spawn(async move {
-                        let _permit = permit;
-                        if let Err(error) = serve_connection(
-                            stream,
-                            acceptor,
-                            local_node_id,
-                            members,
-                            raft,
-                            frame_limit,
-                            group,
-                        )
-                        .await
-                        {
+                        if let Err(error) = serve_connection(stream, &server, permit).await {
                             tracing::debug!(%peer_addr, %error, "cluster RPC connection closed");
                         }
                     });
@@ -618,19 +658,28 @@ pub(super) async fn spawn_rpc_with_witness(
     })
 }
 
-async fn serve_connection(
-    stream: TcpStream,
+struct ServerContext {
     acceptor: TlsAcceptor,
     local_node_id: NodeId,
     members: BTreeMap<NodeId, [u8; 32]>,
     raft: MetadataRaft,
     frame_limit: usize,
     group: Option<Arc<super::MetadataGroup<super::RocksStateMachine>>>,
-) -> Result<()> {
+    receiver: Option<Arc<dyn MigrationReceiver>>,
+    budget: Duration,
+    rpc_limit: Semaphore,
+    push_limit: Semaphore,
+}
+async fn authenticated_hello(
+    stream: TcpStream,
+    server: &ServerContext,
+) -> Result<(tokio_rustls::server::TlsStream<TcpStream>, ProtocolHello)> {
+    let local_node_id = server.local_node_id;
     stream
         .set_nodelay(true)
         .context("enable cluster TCP_NODELAY")?;
-    let mut tls = acceptor
+    let mut tls = server
+        .acceptor
         .accept(stream)
         .await
         .context("authenticate cluster RPC client")?;
@@ -650,24 +699,66 @@ async fn serve_connection(
     if hello.node_id == local_node_id {
         bail!("cluster RPC client must not claim local node ID {local_node_id}");
     }
-    let expected_fingerprint = members.get(&hello.node_id).copied().with_context(|| {
-        format!(
-            "cluster RPC client node {} is not an allowed peer",
-            hello.node_id
-        )
-    })?;
+    let expected_fingerprint = server
+        .members
+        .get(&hello.node_id)
+        .copied()
+        .with_context(|| {
+            format!(
+                "cluster RPC client node {} is not an allowed peer",
+                hello.node_id
+            )
+        })?;
     verify_certificate_bytes(&peer_certificate, expected_fingerprint, hello.node_id)?;
-    let selected_version = negotiate_version(hello.min_version, hello.max_version)?;
-    write_frame(
-        &mut tls,
-        &ProtocolWelcome {
-            selected_version,
-            node_id: local_node_id,
-        },
-        HANDSHAKE_FRAME_LIMIT,
+    Ok((tls, hello))
+}
+async fn serve_connection(
+    stream: TcpStream,
+    server: &ServerContext,
+    handshake: OwnedSemaphorePermit,
+) -> Result<()> {
+    let (mut tls, hello) = timeout(server.budget, authenticated_hello(stream, server))
+        .await
+        .context("cluster hello timed out")??;
+    let selected_version = negotiate_version(
+        hello.min_version.max(hello.mode.min_version()),
+        hello.max_version,
+    )?;
+    // Never wait for a class slot while holding a handshake or Raft slot.
+    let _permit = match hello.mode {
+        ConnectionMode::Rpc => &server.rpc_limit,
+        ConnectionMode::MigrationPush => &server.push_limit,
+    }
+    .try_acquire()
+    .context("cluster connection limit reached")?;
+    drop(handshake);
+    let local_node_id = server.local_node_id;
+    let frame_limit = server.frame_limit;
+
+    timeout(
+        server.budget,
+        write_frame(
+            &mut tls,
+            &ProtocolWelcome {
+                selected_version,
+                node_id: local_node_id,
+            },
+            HANDSHAKE_FRAME_LIMIT,
+        ),
     )
     .await
+    .context("cluster welcome timed out")?
     .context("write cluster protocol welcome")?;
+    if hello.mode == ConnectionMode::MigrationPush {
+        return migration::receive(
+            &mut tls,
+            hello.node_id,
+            local_node_id,
+            server.receiver.as_deref(),
+            server.budget,
+        )
+        .await;
+    }
 
     loop {
         let request = match read_frame(&mut tls, frame_limit).await {
@@ -675,16 +766,19 @@ async fn serve_connection(
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(error) => return Err(error).context("read cluster RPC request"),
         };
-        let response =
-            if selected_version < 4 && matches!(&request, RpcRequest::ConfirmRemoval { .. }) {
-                RpcResponse::ProtocolError("confirm removal requires cluster RPC v4".into())
-            } else if selected_version < 3 && matches!(&request, RpcRequest::ConfirmSeal { .. }) {
-                RpcResponse::ProtocolError("confirm seal requires cluster RPC v3".into())
-            } else if selected_version < 2 && matches!(&request, RpcRequest::WitnessPrefix(_)) {
-                RpcResponse::ProtocolError("witness requires cluster RPC v2".into())
-            } else {
-                dispatch_request(&raft, group.as_deref(), request).await
-            };
+        let response = if selected_version < 5
+            && matches!(&request, RpcRequest::WitnessPartitionPrefix(_))
+        {
+            RpcResponse::ProtocolError("partition witnesses require cluster RPC v5".into())
+        } else if selected_version < 4 && matches!(&request, RpcRequest::ConfirmRemoval { .. }) {
+            RpcResponse::ProtocolError("confirm removal requires cluster RPC v4".into())
+        } else if selected_version < 3 && matches!(&request, RpcRequest::ConfirmSeal { .. }) {
+            RpcResponse::ProtocolError("confirm seal requires cluster RPC v3".into())
+        } else if selected_version < 2 && matches!(&request, RpcRequest::WitnessPrefix(_)) {
+            RpcResponse::ProtocolError("witness requires cluster RPC v2".into())
+        } else {
+            dispatch_request(&server.raft, server.group.as_deref(), request).await
+        };
         write_frame(&mut tls, &response, frame_limit)
             .await
             .context("write cluster RPC response")?;
@@ -704,9 +798,15 @@ async fn dispatch_request(
             RpcResponse::InstallSnapshot(raft.install_snapshot(request).await)
         }
         RpcRequest::Vote(request) => RpcResponse::Vote(raft.vote(request).await),
+        RpcRequest::WitnessPartitionPrefix(prefix) => {
+            RpcResponse::WitnessPartitionPrefix(match group {
+                Some(g) => confirm_prefix(raft, g.state_machine(), prefix, true).await,
+                None => false,
+            })
+        }
         RpcRequest::WitnessPrefix(prefix) => {
             let confirmed = match group {
-                Some(group) => confirm_prefix(raft, group.state_machine(), prefix).await,
+                Some(group) => confirm_prefix(raft, group.state_machine(), prefix, false).await,
                 _ => false,
             };
             RpcResponse::WitnessPrefix(confirmed)
@@ -759,6 +859,7 @@ pub(crate) async fn confirm_prefix(
     raft: &MetadataRaft,
     state: &super::RocksStateMachine,
     prefix: openraft::LogId<NodeId>,
+    partition_witnesses: bool,
 ) -> bool {
     if !matches!(state.witness_prefix(prefix).await, Ok(true)) {
         return false;
@@ -766,6 +867,17 @@ pub(crate) async fn confirm_prefix(
     // Sample the core *after* storage. A newer leader can replace a conflicting
     // log suffix during snapshot installation, but cannot restore an older vote.
     raft.with_raft_state(move |s| {
+        if partition_witnesses {
+            // Equal committed LogIds bind the entire applied assignment and membership.
+            // A failed election need not invalidate this partition's authority.
+            return s.committed == Some(prefix)
+                && s.membership_state
+                    .effective()
+                    .membership()
+                    .get_joint_config()
+                    .len()
+                    == 1;
+        }
         let vote = *s.vote_ref();
         s.committed == Some(prefix)
             && vote.is_committed()
@@ -1066,6 +1178,7 @@ impl RpcResponse {
             Self::Proposal(_) => "proposal",
             Self::ConfirmRemoval(_) => "confirm_removal",
             Self::ConfirmSeal(_) => "confirm_seal",
+            Self::WitnessPartitionPrefix(_) => "witness_partition_prefix",
             Self::WitnessPrefix(_) => "witness_prefix",
             Self::ReadBarrier(_) => "read_barrier",
             Self::ProtocolError(_) => "protocol_error",
@@ -1083,7 +1196,9 @@ mod tests {
         assert_eq!(negotiate_version(1, 2).unwrap(), 2);
         assert_eq!(negotiate_version(1, 3).unwrap(), 3);
         assert_eq!(negotiate_version(1, 4).unwrap(), 4);
-        assert!(negotiate_version(5, 6).is_err());
+        assert_eq!(negotiate_version(1, 5).unwrap(), 5);
+        assert_eq!(negotiate_version(6, 7).unwrap(), 6);
+        assert!(negotiate_version(7, 7).is_err());
         assert!(negotiate_version(2, 1).is_err());
     }
 
@@ -1091,6 +1206,7 @@ mod tests {
     async fn frame_codec_round_trips_and_rejects_oversized_frames() {
         let (mut writer, mut reader) = tokio::io::duplex(1024);
         let request = ProtocolHello {
+            mode: ConnectionMode::Rpc,
             min_version: 1,
             max_version: 1,
             node_id: NodeId::new(7),

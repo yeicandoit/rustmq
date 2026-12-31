@@ -67,15 +67,21 @@
     - [ ] 保证 QoS 0 不进入全局 Raft 热路径，QoS 1/2 只提交需要持久化的状态转换
       - [x] 显式转发不追加元数据日志；owner 对已到达的一批请求共用一次新的 quorum 读和本地 apply 等待，晚到请求不能复用。每条投递/重放仍在锁内验证成员、owner、epoch。已验证 leader/follower 两种 owner 各收 12 条并发 QoS 0 时校验轮数均少于 12，丢失 quorum 后不返回成功。
       - [x] 本地出站 QoS 1/2 只为可恢复的 Control inflight、队列和阶段变化保存 Session；重复 PUBREC 仍回 PUBREL，不重复写盘。保留跨流淘汰 Control 队列项、retained 和零过期 Session 的 Will 恢复语义。
-      - [ ] 去掉每批对全局元数据多数派的依赖：实现能在 cutover、移除成员、隔离及重启后拒绝旧 owner 的分区级写入校验。不能用本地 TTL 缓存代替；业务状态的分区复制见阶段 3。
+      - [x] 去掉每批对全局元数据多数派的依赖：实现能在 cutover、移除成员、隔离及重启后拒绝旧 owner 的分区级写入校验。不能用本地 TTL 缓存代替；业务状态的分区复制见阶段 3。
         - [x] 已提交 membership 移除 owner 后，同 NodeId 再加入时原子递增其分区 epoch，废弃依赖旧 epoch 的 Prepare/CatchUp；单纯升降 voter 不递增。此变更影响状态机 apply 语义，所有节点升级完成前不要重新加入已移除的 owner。
         - [x] cutover 校验目标成员连续性：Prepare 之后任何目标副本被移除，即使同 NodeId 重新加入也必须中止并重新 Prepare/CatchUp。撤销随 RocksDB 和快照恢复。新版 leader 提交 V3 分区命令，升级期间暂停分区提案直到所有节点升级；旧 V2 日志按原语义重放，未切换的旧迁移需重新准备。
         - [x] 单分区批次可直接由已分配的投票副本见证同一已应用日志前缀，不经 leader ReadBarrier。见证须同时覆盖稳定 voter 集和副本集的多数；校验持久日志后缀、清理水位和当前投票，迟到请求不可复用。已验证三节点中两个 follower 确认转发、双节点失去多数后拒绝重放。
         - [x] 切换前持久撤销旧 owner：CatchUp 后显式提交 `Sealing`，旧 owner 应用后拒绝新投递与重放，切换前允许中止。leader 只有在原 owner 确认同一迁移已封写后才提交 V4 Cutover；远端确认需要控制 RPC v3。源节点离线或尚未应用时可用原请求 ID 重试。升级完所有节点再发起迁移。
         - [x] 成员移除前持久撤销写权限：`remove_node` 先提交 V5 撤销记录，冻结现有分区 owner 名单。各 owner 应用后拒绝该成员发送、接收的新写入和重放；全部通过控制 RPC v4 或本地确认同一代次后才降级和移除。离线 owner 阻止完成，重试及重启沿用记录，单纯降级不解除撤销。
-        - [ ] 小副本集仍不能独立于元数据多数派授权；下一步是在有 cutover/成员移除互锁的前提下接入不依赖 voter 交集的分区确认。联合成员配置、混合分区批次或见证不足仍回退到 leader quorum 读。
+        - [x] 所有节点升级后可启用 `cluster.partition_witnesses`：owner 启动时先追平 quorum 读，之后单分区批次由含 owner 的已分配副本多数确认，无需 voter 交集。cutover/成员移除仍等 owner 持久封写；观察到联合配置、混合分区批次或见证不足时回退到 leader quorum 读。已验证仅由 learner 组成的副本集在全部 voter 停止后仍能写入，失去分区多数后不能重放。
   - [ ] 阶段 3：业务状态复制
     - [ ] 复制 durable Session、Control Subscription、retained、pending/active Will 和离线队列
+      - [x] 实现源端分区快照读取：按 client ID 收集 Session 和 pending Will，按 topic 收集 retained；从同一 redb 读事务逐条读取值及删除 revision，不包含管理数据。
+      - [x] 将源端快照绑定到可续读的进程内变更窗口：在同一 writer 命令建立快照和游标，按 redb 提交批次追读分区增量。落后超过窗口、单批超限或源端重启必须重新取快照；读到末尾不等于封写。
+      - [x] 源端按迁移 ID、源 owner/epoch、目标副本和捕获 ID 导出快照与增量，每块最多 64 KiB，独立编号。返回每块前重新 quorum 读并校验迁移与成员状态；中止、替换或失去 quorum 后旧流不能继续。
+      - [x] 通过独立 RPC v6 双向认证连接传输迁移分块。目标校验身份、迁移、成员和分块顺序，将完整快照及各增量事务原子写入独立 redb 副本镜像。断线不自动重放，阶段性 ACK 不授权切换。
+      - [x] 目标端将完整迁移身份与基础镜像原子提交；目标 runtime 重启后可按 capture ID 查询已提交位置，也可按迁移发现并验证本地镜像。缺失身份的旧镜像需重新捕获，不能根据目录名认领。位置仅在单次捕获内有效，不授权切换。
+      - [ ] 为所有业务写入建立最终封写位置；确认目标副本持久追平、将确认绑定到迁移后才允许业务数据切换，并接入已安装镜像的恢复与回收。
     - [ ] 复制出站 QoS 1/2 inflight phase、packet id、重试状态和 reconnect replay 边界
     - [ ] 定义入站 QoS 2、QUIC 数据流状态和临时在线路由的明确一致性/非持久化边界
     - [ ] 实现 owner 故障后的 session takeover、Will 单次语义边界和 retained/offline queue failover
@@ -86,10 +92,15 @@
     - [ ] 节点下线、drain、rebalance 和维护模式与 ownership epoch 联动
   - [ ] 可靠性与故障测试
     - [ ] 静态 3 节点集成测试：建群、选主、成员变更、snapshot、全量重启和滚动重启
+      - [x] 元数据滚动重启：逐个停止并重启三个 voter（含原 leader），验证每次停机期间剩余多数派均能按上一 revision 提交更新，重启节点重新应用到该提交位置。此用例不覆盖进程崩溃或 MQTT 会话接管。
+      - [x] 支持 `cluster.snapshot_log_retention`（默认 1000，可设为 0）；三 voter 验证缺失日志被 leader 清理后，重启 follower 安装远端快照，重新打开 RocksDB 可读到原值和 revision。
     - [ ] leader crash、follower crash、网络分区、少数派隔离、quorum 丢失和恢复测试
+      - [x] 三 voter 元数据 quorum 恢复：两个 follower 停机时，孤立 leader 能追加但不能应用或确认写入；恢复一个 follower 后，同 ID 重试返回原回执，下一笔条件更新可继续提交。
     - [ ] 验证 quorum 丢失时 durable partition 拒绝写入，绝不接受 split-brain 状态
     - [ ] 验证跨节点 QoS 1/2 重试去重、旧 epoch 拒绝、session failover 和 Will 不静默丢失
     - [ ] 增加故障注入、属性测试、长时间 soak 和 RocksDB/snapshot 损坏启动失败测试
+      - [x] RocksDB 启动校验：已应用状态与快照的日志索引相同时，日志 ID、成员和应用状态必须一致；已应用索引低于快照时，即使任期更高也拒绝启动。已验证正常滞后快照可恢复，无需磁盘格式迁移。
+      - [x] 校验保留日志及清理边界：索引空洞、重叠或任期回退均拒绝启动，空库与全部清理后的合法状态仍可打开。
   - [ ] redb schema v7 到集群存储的迁移
     - [ ] 定义可重复执行的离线导出、校验、导入和回滚流程，原数据库保持只读备份
     - [ ] 迁移 Session、retained、Will、inflight、offline queue、API Key、ban 和 Dashboard 用户
