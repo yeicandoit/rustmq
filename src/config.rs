@@ -267,6 +267,8 @@ pub struct ClusterConfig {
     pub election_timeout_min_ms: u64,
     pub election_timeout_max_ms: u64,
     pub snapshot_threshold: u64,
+    /// Number of entries already covered by a snapshot to retain for log replication.
+    pub snapshot_log_retention: u64,
     pub snapshot_max_chunk_bytes: u64,
     pub max_rpc_frame_bytes: usize,
     pub max_inflight_rpcs: usize,
@@ -276,6 +278,8 @@ pub struct ClusterConfig {
     pub forward_partition_capacity: usize,
     /// Maximum entries in the owner's forward deduplication cache.
     pub forward_dedup_capacity: usize,
+    /// Enable only after every metadata writer enforces seal and removal confirmations.
+    pub partition_witnesses: bool,
 }
 
 impl Default for ClusterConfig {
@@ -305,12 +309,14 @@ impl Default for ClusterConfig {
             election_timeout_min_ms: 1_500,
             election_timeout_max_ms: 3_000,
             snapshot_threshold: 10_000,
+            snapshot_log_retention: 1_000,
             snapshot_max_chunk_bytes: 3 * 1024 * 1024,
             max_rpc_frame_bytes: 16 * 1024 * 1024,
             max_inflight_rpcs: 64,
             forward_node_capacity: 128,
             forward_partition_capacity: 32,
             forward_dedup_capacity: 65_536,
+            partition_witnesses: false,
         }
     }
 }
@@ -454,6 +460,27 @@ impl ClusterConfig {
         Ok(())
     }
 
+    fn apply_snapshot_env(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
+        for (name, field) in [
+            (
+                "RUSTMQ_CLUSTER_SNAPSHOT_THRESHOLD",
+                &mut self.snapshot_threshold,
+            ),
+            (
+                "RUSTMQ_CLUSTER_SNAPSHOT_LOG_RETENTION",
+                &mut self.snapshot_log_retention,
+            ),
+            (
+                "RUSTMQ_CLUSTER_SNAPSHOT_MAX_CHUNK_BYTES",
+                &mut self.snapshot_max_chunk_bytes,
+            ),
+        ] {
+            if let Some(value) = get(name) {
+                *field = value.parse().context(name)?;
+            }
+        }
+        Ok(())
+    }
     fn apply_forward_capacity_env(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         for (name, field) in [
             (
@@ -485,6 +512,7 @@ impl ClusterConfig {
             install_snapshot_timeout: self.rpc_timeout_ms,
             snapshot_policy: SnapshotPolicy::LogsSinceLast(self.snapshot_threshold),
             snapshot_max_chunk_size: self.snapshot_max_chunk_bytes,
+            max_in_snapshot_log_to_keep: self.snapshot_log_retention,
             ..RaftConfig::default()
         }
         .validate()
@@ -849,15 +877,9 @@ impl Config {
                 .parse()
                 .context("RUSTMQ_CLUSTER_ELECTION_TIMEOUT_MAX_MS")?;
         }
-        if let Ok(value) = std::env::var("RUSTMQ_CLUSTER_SNAPSHOT_THRESHOLD") {
-            config.cluster.snapshot_threshold =
-                value.parse().context("RUSTMQ_CLUSTER_SNAPSHOT_THRESHOLD")?;
-        }
-        if let Ok(value) = std::env::var("RUSTMQ_CLUSTER_SNAPSHOT_MAX_CHUNK_BYTES") {
-            config.cluster.snapshot_max_chunk_bytes = value
-                .parse()
-                .context("RUSTMQ_CLUSTER_SNAPSHOT_MAX_CHUNK_BYTES")?;
-        }
+        config
+            .cluster
+            .apply_snapshot_env(|name| std::env::var(name).ok())?;
         if let Ok(value) = std::env::var("RUSTMQ_CLUSTER_MAX_RPC_FRAME_BYTES") {
             config.cluster.max_rpc_frame_bytes = value
                 .parse()
@@ -1010,6 +1032,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn snapshot_log_retention_preserves_default_and_allows_zero() {
+        for (text, expected) in [
+            ("", RaftConfig::default().max_in_snapshot_log_to_keep),
+            ("snapshot_log_retention=0", 0),
+            ("snapshot_log_retention=13", 13),
+        ] {
+            let config: ClusterConfig = toml::from_str(text).unwrap();
+            assert_eq!(
+                config.raft_config().unwrap().max_in_snapshot_log_to_keep,
+                expected
+            );
+        }
+        let mut config = valid_cluster_config();
+        let name = "RUSTMQ_CLUSTER_SNAPSHOT_LOG_RETENTION";
+        config
+            .apply_snapshot_env(|key| (key == name).then(|| "7".into()))
+            .unwrap();
+        assert_eq!(config.raft_config().unwrap().max_in_snapshot_log_to_keep, 7);
+        assert!(config
+            .apply_snapshot_env(|key| (key == name).then(|| "-1".into()))
+            .unwrap_err()
+            .to_string()
+            .contains(name));
+        assert!(toml::from_str::<ClusterConfig>("snapshot_log_retention=-1").is_err());
+    }
     #[test]
     fn enabled_cluster_config_rejects_unsafe_identity_and_timing() {
         let mut config = valid_cluster_config();

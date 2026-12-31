@@ -34,6 +34,7 @@ pub type PartitionFenceValidation =
     std::result::Result<super::PartitionAssignment, super::PartitionFenceError>;
 
 pub trait MetadataStateReader: Send + Sync + 'static {
+    fn member_removal(&self) -> MetadataStateFuture<'_, Option<super::MemberRemoval>>;
     fn get<'a>(&'a self, key: &'a str) -> MetadataStateFuture<'a, Option<MetadataValue>>;
 
     fn partition_assignment(
@@ -130,6 +131,8 @@ pub struct MetadataGroupStatus {
 pub struct MetadataGroup<S> {
     raft: MetadataRaft,
     state_machine: Arc<S>,
+    cutover_network: Option<super::ClusterNetworkFactory>,
+    membership_ops: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl<S> MetadataGroup<S>
@@ -163,6 +166,8 @@ where
         Ok(Self {
             raft,
             state_machine,
+            cutover_network: None,
+            membership_ops: Arc::default(),
         })
     }
 
@@ -288,6 +293,15 @@ where
         node: MetadataNode,
         catch_up_timeout: Duration,
     ) -> Result<bool> {
+        let _guard = self.membership_ops.lock().await;
+        self.add_learner_locked(id, node, catch_up_timeout).await
+    }
+    async fn add_learner_locked(
+        &self,
+        id: NodeId,
+        node: MetadataNode,
+        catch_up_timeout: Duration,
+    ) -> Result<bool> {
         if !id.is_set() {
             anyhow::bail!("learner node ID must not be zero");
         }
@@ -304,6 +318,10 @@ where
             None => true,
         };
 
+        anyhow::ensure!(
+            self.state_machine.member_removal().await?.is_none(),
+            "finish pending member removal before adding a learner"
+        );
         tokio::time::timeout(catch_up_timeout, self.raft.add_learner(id, node, true))
             .await
             .with_context(|| format!("timed out waiting for learner {id} to catch up"))?
@@ -321,6 +339,7 @@ where
         voters: BTreeSet<NodeId>,
         catch_up_timeout: Duration,
     ) -> Result<bool> {
+        let _guard = self.membership_ops.lock().await;
         if voters.is_empty() {
             anyhow::bail!("metadata Raft voter set must not be empty");
         }
@@ -332,6 +351,10 @@ where
         if current_voters == voters {
             return Ok(false);
         }
+        anyhow::ensure!(
+            self.state_machine.member_removal().await?.is_none(),
+            "finish pending member removal before changing voters"
+        );
         let unknown = voters
             .iter()
             .filter(|id| !nodes.contains_key(id))
@@ -346,7 +369,7 @@ where
                 .get(id)
                 .cloned()
                 .with_context(|| format!("missing metadata for learner {id}"))?;
-            self.add_learner(*id, node, catch_up_timeout).await?;
+            self.add_learner_locked(*id, node, catch_up_timeout).await?;
         }
 
         self.raft
@@ -359,21 +382,87 @@ where
     /// Safely remove one member. Voters are demoted through joint consensus
     /// before their node metadata is removed. The last voter cannot be removed.
     pub async fn remove_node(&self, id: NodeId) -> Result<bool> {
-        let (mut voters, nodes) = self.membership_linearizable().await?;
+        let _guard = self.membership_ops.lock().await;
+        let (voters, nodes) = self.membership_linearizable().await?;
         if !nodes.contains_key(&id) {
             return Ok(false);
         }
-
-        if voters.remove(&id) {
-            if voters.is_empty() {
-                anyhow::bail!("cannot remove the last metadata Raft voter");
+        anyhow::ensure!(
+            voters != BTreeSet::from([id]),
+            "cannot remove the last metadata Raft voter"
+        );
+        let (local, vote, expected_membership) = {
+            let metrics = self.raft.metrics();
+            let m = metrics.borrow();
+            (
+                m.id,
+                m.vote,
+                m.membership_config
+                    .log_id()
+                    .context("missing membership log ID")?,
+            )
+        };
+        let removal = if let Some(pending) = self.state_machine.member_removal().await? {
+            anyhow::ensure!(
+                pending.node_id == id,
+                "member {} already has a pending removal",
+                pending.node_id
+            );
+            pending
+        } else {
+            let response = self
+                .raft
+                .client_write(MetadataRequest {
+                    request_id: String::new(),
+                    command: MetadataCommand::V5BeginRemoval {
+                        node_id: id,
+                        expected_membership,
+                    },
+                })
+                .await
+                .context("commit partition authority revocation before member removal")?;
+            match response.data.result {
+                super::MetadataResult::RemovalPrepared { removal } => removal,
+                other => anyhow::bail!("could not prepare removal of node {id}: {other:?}"),
             }
+        };
+        // Every existing owner may accept a forward from `id`. An owner first
+        // assigned after this log entry must apply the revocation before its assignment.
+        for &owner in &removal.owners {
+            if owner == local {
+                anyhow::ensure!(
+                    self.confirms_removal(id, removal.generation).await?,
+                    "local removal intent changed"
+                );
+            } else {
+                self.cutover_network
+                    .as_ref()
+                    .context("no transport for owner revocation confirmation")?
+                    .confirm_removal(owner, id, removal.generation)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "owner {owner} has not confirmed removal of {id}; retry remove_node"
+                        )
+                    })?;
+            }
+        }
+        // Do not drive membership from a previous term, generation, or voter set
+        // after waiting for remote owners. A new leader can resume the same intent.
+        let (mut voters, _) = self.membership_linearizable().await?;
+        self.check_removal(&removal, vote).await?;
+        if voters.remove(&id) {
+            anyhow::ensure!(
+                !voters.is_empty(),
+                "cannot remove the last metadata Raft voter"
+            );
             self.raft
                 .change_membership(voters, true)
                 .await
                 .with_context(|| format!("demote metadata Raft voter {id}"))?;
+            self.raft.ensure_linearizable().await?;
+            self.check_removal(&removal, vote).await?;
         }
-
         self.raft
             .change_membership(ChangeMembers::RemoveNodes(BTreeSet::from([id])), true)
             .await
@@ -381,6 +470,28 @@ where
         Ok(true)
     }
 
+    async fn check_removal(
+        &self,
+        removal: &super::MemberRemoval,
+        vote: openraft::Vote<NodeId>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.state_machine.member_removal().await?.as_ref() == Some(removal)
+                && self.raft.metrics().borrow().vote == vote,
+            "leadership or removal generation changed; retry remove_node"
+        );
+        Ok(())
+    }
+    pub(crate) async fn confirms_removal(&self, id: NodeId, generation: u64) -> Result<bool> {
+        let local = self.raft.metrics().borrow().id;
+        Ok(self.state_machine.member_removal().await?.is_some_and(|r| {
+            r.node_id == id && r.generation == generation && r.owners.contains(&local)
+        }))
+    }
+    pub async fn member_removal_linearizable(&self) -> Result<Option<super::MemberRemoval>> {
+        self.raft.ensure_linearizable().await?;
+        self.state_machine.member_removal().await
+    }
     fn learner_is_caught_up(&self, id: NodeId) -> bool {
         let metrics = self.raft.metrics();
         let metrics = metrics.borrow();
@@ -413,15 +524,70 @@ where
         Ok((voters, nodes))
     }
 
+    pub(crate) fn with_cutover_network(mut self, network: super::ClusterNetworkFactory) -> Self {
+        self.cutover_network = Some(network);
+        self
+    }
+    pub(crate) fn state_machine(&self) -> &S {
+        &self.state_machine
+    }
+    /// Read the applied migration, not a Raft replication metric. On the broker
+    /// this lock becomes readable only after existing dispatches have drained
+    /// and the Sealing transition has been durably applied to RocksDB.
+    pub(crate) async fn confirms_seal(&self, partition: u32, id: u64) -> Result<bool> {
+        let local = self.raft.metrics().borrow().id;
+        Ok(self
+            .state_machine
+            .partition_migration(partition)
+            .await?
+            .is_some_and(|m| {
+                m.migration_id == id
+                    && m.source.owner == local
+                    && m.phase == super::MigrationPhase::Sealing
+            }))
+    }
     pub async fn write(&self, request: MetadataRequest) -> Result<MetadataResponse> {
+        anyhow::ensure!(
+            !matches!(request.command, MetadataCommand::V5BeginRemoval { .. }),
+            "member revocation requires remove_node"
+        );
+        let mut request = request.into_proposal();
+        if let MetadataCommand::V4Cutover {
+            partition_id,
+            migration_id,
+            sealed_source,
+        } = &mut request.command
+        {
+            let migration = self.partition_migration_linearizable(*partition_id).await?;
+            if let Some(m) = migration.filter(|m| {
+                m.migration_id == *migration_id && m.phase == super::MigrationPhase::Sealing
+            }) {
+                let local = self.raft.metrics().borrow().id;
+                let confirmed = if m.source.owner == local {
+                    self.confirms_seal(*partition_id, *migration_id).await?
+                } else {
+                    self.cutover_network
+                        .as_ref()
+                        .context("no transport to confirm the source owner seal")?
+                        .confirm_seal(m.source.owner, *partition_id, *migration_id)
+                        .await?
+                };
+                // A delayed apply or lost ACK is retryable using the same request ID.
+                // Do not commit a negative receipt. Apply rechecks phase/ID on success.
+                anyhow::ensure!(
+                    confirmed,
+                    "source owner has not confirmed the migration seal; retry cutover"
+                );
+                *sealed_source = Some(m.source.owner);
+            }
+        }
         Ok(self
             .raft
-            .client_write(request.into_proposal())
+            .client_write(request)
             .await
             .context("write metadata through Raft leader")?
             .data)
     }
-
     pub async fn get_linearizable(&self, key: &str) -> Result<Option<MetadataValue>> {
         self.raft
             .ensure_linearizable()

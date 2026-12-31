@@ -8,6 +8,8 @@ use super::{
     PartitionFenceError, PartitionMigration, PartitionWriteFence,
 };
 
+pub(crate) mod removal;
+
 const MAX_PARTITION_REPLICAS: usize = 64;
 const RENDEZVOUS_DOMAIN: &[u8] = b"rustmq-partition-rendezvous-v1";
 
@@ -76,9 +78,19 @@ pub fn rendezvous_partition_candidate(
 
 pub(crate) fn validate_partition_write(
     assignments: &BTreeMap<u32, PartitionAssignment>,
+    migrations: &BTreeMap<u32, PartitionMigration>,
     committed_nodes: &BTreeSet<NodeId>,
+    removal: Option<&super::types::MemberRemoval>,
     fence: PartitionWriteFence,
 ) -> std::result::Result<PartitionAssignment, PartitionFenceError> {
+    if let Some(r) =
+        removal.filter(|r| r.node_id == fence.source_node || r.node_id == fence.target_owner)
+    {
+        return Err(PartitionFenceError::MemberRevoking {
+            node_id: r.node_id,
+            generation: r.generation,
+        });
+    }
     if !committed_nodes.contains(&fence.source_node) {
         return Err(PartitionFenceError::SourceNotCommitted {
             source_node: fence.source_node,
@@ -106,15 +118,87 @@ pub(crate) fn validate_partition_write(
             current_epoch: assignment.ownership_epoch,
         });
     }
+    if let Some(migration) = migrations.get(&fence.partition_id) {
+        if migration.phase == MigrationPhase::Sealing {
+            return Err(PartitionFenceError::PartitionSealed {
+                partition_id: fence.partition_id,
+                migration_id: migration.migration_id,
+            });
+        }
+    }
     Ok(assignment)
 }
 
+/// Apply this in the same state-machine transaction as the committed membership.
+/// A NodeId can be reused: an owner returning as a learner is a new admission,
+/// whereas promotion/demotion without removal does not change its authority.
+pub(crate) fn apply_partition_membership(
+    assignments: &mut BTreeMap<u32, PartitionAssignment>,
+    migrations: &mut BTreeMap<u32, PartitionMigration>,
+    revision: &mut u64,
+    previous: &openraft::StoredMembership<NodeId, super::MetadataNode>,
+    next: &openraft::Membership<NodeId, super::MetadataNode>,
+) -> std::io::Result<()> {
+    // A rejoined NodeId is not evidence that the replacement caught up. Record
+    // removal even if the target is a non-owner learner. Never reset this bit
+    // on re-admission; only a new Prepare can establish continuity again.
+    for migration in migrations.values_mut() {
+        if matches!(
+            migration.phase,
+            MigrationPhase::Prepare | MigrationPhase::CatchUp | MigrationPhase::Sealing
+        ) && migration.target_membership_intact
+            && migration
+                .target_replicas
+                .iter()
+                .any(|id| next.get_node(id).is_none())
+        {
+            migration.target_membership_intact = false;
+        }
+    }
+    let added: BTreeSet<_> = next
+        .nodes()
+        .map(|(id, _)| *id)
+        .filter(|id| previous.membership().get_node(id).is_none())
+        .collect();
+    if added.is_empty() {
+        return Ok(());
+    }
+    let affected: Vec<_> = assignments
+        .values_mut()
+        .filter(|a| added.contains(&a.owner))
+        .collect();
+    if affected.is_empty() {
+        return Ok(());
+    }
+    let next_revision = revision
+        .checked_add(1)
+        .ok_or_else(|| std::io::Error::other("metadata revision exhausted"))?;
+    // Check for overflow before mutating even the volatile state machine.
+    if affected.iter().any(|a| a.ownership_epoch == u64::MAX) {
+        return Err(std::io::Error::other("partition ownership epoch exhausted"));
+    }
+    for assignment in affected {
+        assignment.ownership_epoch += 1;
+        assignment.revision = next_revision;
+        if let Some(migration) = migrations.get_mut(&assignment.partition_id) {
+            if matches!(
+                migration.phase,
+                MigrationPhase::Prepare | MigrationPhase::CatchUp | MigrationPhase::Sealing
+            ) {
+                migration.phase = MigrationPhase::Aborted;
+            }
+        }
+    }
+    *revision = next_revision;
+    Ok(())
+}
 pub(crate) fn apply_partition_command(
     assignments: &mut BTreeMap<u32, PartitionAssignment>,
     migrations: &mut BTreeMap<u32, PartitionMigration>,
     revision: &mut u64,
     committed_nodes: &BTreeSet<NodeId>,
     command: MetadataCommandV2,
+    guarded: bool,
 ) -> MetadataResult {
     let plan = matches!(command, MetadataCommandV2::PlanPartition { .. });
     match command {
@@ -147,6 +231,7 @@ pub(crate) fn apply_partition_command(
                             expected_epoch.unwrap_or(source.ownership_epoch),
                             owner,
                             replicas,
+                            guarded,
                         );
                     }
                 }
@@ -178,8 +263,22 @@ pub(crate) fn apply_partition_command(
                 expected_epoch,
                 target_owner,
                 target_replicas,
+                guarded,
             )
         }
+        MetadataCommandV2::AdvanceMigration {
+            partition_id,
+            migration_id,
+            phase: MigrationPhase::Cutover,
+        } => apply_cutover(
+            assignments,
+            migrations,
+            revision,
+            committed_nodes,
+            partition_id,
+            migration_id,
+            CutoverAuthority::Legacy { guarded },
+        ),
         MetadataCommandV2::AdvanceMigration {
             partition_id,
             migration_id,
@@ -196,25 +295,15 @@ pub(crate) fn apply_partition_command(
                     migration: migration.clone(),
                 };
             }
-            use MigrationPhase::{Aborted, CatchUp, Cleanup, Cutover, Prepare};
+            use MigrationPhase::{Aborted, CatchUp, Cleanup, Cutover, Prepare, Sealing};
             match (migration.phase, phase) {
-                (CatchUp, Cutover) => {
-                    // Revalidate the destination against membership at apply time.
-                    // This is the only transition that changes write authority.
-                    let result = apply_assignment(
-                        assignments,
-                        revision,
-                        committed_nodes,
-                        partition_id,
-                        migration.target_owner,
-                        migration.target_replicas.clone(),
-                        Some(migration.source.ownership_epoch),
-                    );
-                    if !matches!(result, MetadataResult::PartitionAssigned { .. }) {
-                        return result;
-                    }
+                (CatchUp, Sealing) if !migration.target_membership_intact => {
+                    return rejected("target membership continuity not established; abort and prepare a new migration");
                 }
-                (Prepare, CatchUp) | (Cutover, Cleanup) | (Prepare | CatchUp, Aborted) => {
+                (Prepare, CatchUp)
+                | (CatchUp, Sealing)
+                | (Cutover, Cleanup)
+                | (Prepare | CatchUp | Sealing, Aborted) => {
                     let Some(next) = revision.checked_add(1) else {
                         return rejected("metadata revision exhausted");
                     };
@@ -230,6 +319,61 @@ pub(crate) fn apply_partition_command(
     }
 }
 
+pub(crate) enum CutoverAuthority {
+    Legacy { guarded: bool },
+    Sealed(Option<NodeId>),
+}
+pub(crate) fn apply_cutover(
+    assignments: &mut BTreeMap<u32, PartitionAssignment>,
+    migrations: &mut BTreeMap<u32, PartitionMigration>,
+    revision: &mut u64,
+    committed_nodes: &BTreeSet<NodeId>,
+    partition_id: u32,
+    migration_id: u64,
+    authority: CutoverAuthority,
+) -> MetadataResult {
+    use MigrationPhase::{CatchUp, Cutover, Sealing};
+    let Some(migration) = migrations.get_mut(&partition_id) else {
+        return rejected("partition has no migration");
+    };
+    if migration.migration_id != migration_id {
+        return rejected("stale partition migration ID");
+    }
+    if migration.phase != Cutover {
+        let require_continuity = match (migration.phase, authority) {
+            (CatchUp, CutoverAuthority::Legacy { guarded }) => guarded,
+            (Sealing, CutoverAuthority::Sealed(source)) => {
+                if source != Some(migration.source.owner) {
+                    return rejected("cutover requires confirmation from the sealed source owner");
+                }
+                true
+            }
+            _ => return rejected("invalid partition migration phase transition"),
+        };
+        if require_continuity && !migration.target_membership_intact {
+            return rejected(
+                "target membership continuity not established; abort and prepare a new migration",
+            );
+        }
+        let result = apply_assignment(
+            assignments,
+            revision,
+            committed_nodes,
+            partition_id,
+            migration.target_owner,
+            migration.target_replicas.clone(),
+            Some(migration.source.ownership_epoch),
+        );
+        if !matches!(result, MetadataResult::PartitionAssigned { .. }) {
+            return result;
+        }
+        migration.phase = Cutover;
+    }
+    MetadataResult::MigrationUpdated {
+        migration: migration.clone(),
+    }
+}
+#[allow(clippy::too_many_arguments)]
 fn prepare_migration(
     migrations: &mut BTreeMap<u32, PartitionMigration>,
     revision: &mut u64,
@@ -238,6 +382,7 @@ fn prepare_migration(
     expected_epoch: u64,
     target_owner: NodeId,
     target_replicas: BTreeSet<NodeId>,
+    target_membership_intact: bool,
 ) -> MetadataResult {
     let partition_id = source.partition_id;
     if source.ownership_epoch != expected_epoch {
@@ -267,6 +412,7 @@ fn prepare_migration(
         source: source.clone(),
         target_owner,
         target_replicas,
+        target_membership_intact,
     };
     migrations.insert(partition_id, migration.clone());
     *revision = migration_id;
@@ -395,7 +541,7 @@ mod tests {
             ownership_epoch: 3,
         };
         assert_eq!(
-            validate_partition_write(&assignments, &members, valid)
+            validate_partition_write(&assignments, &BTreeMap::new(), &members, None, valid)
                 .expect("valid partition fence")
                 .owner,
             NodeId::new(2)
@@ -403,7 +549,9 @@ mod tests {
         assert!(matches!(
             validate_partition_write(
                 &assignments,
+                &BTreeMap::new(),
                 &members,
+                None,
                 PartitionWriteFence {
                     target_owner: NodeId::new(1),
                     ..valid
@@ -415,7 +563,9 @@ mod tests {
         assert!(matches!(
             validate_partition_write(
                 &assignments,
+                &BTreeMap::new(),
                 &members,
+                None,
                 PartitionWriteFence {
                     ownership_epoch: 2,
                     ..valid
@@ -429,7 +579,9 @@ mod tests {
         assert!(matches!(
             validate_partition_write(
                 &assignments,
+                &BTreeMap::new(),
                 &members,
+                None,
                 PartitionWriteFence {
                     source_node: NodeId::new(3),
                     ..valid
@@ -468,6 +620,7 @@ mod tests {
             &mut revision,
             &members,
             command(1, &[1, 2], Some(0)),
+            true,
         );
         let MetadataResult::PartitionAssigned { assignment, .. } = first else {
             panic!("expected assignment");
@@ -481,6 +634,7 @@ mod tests {
             &mut revision,
             &members,
             command(1, &[1, 2], Some(1)),
+            true,
         );
         assert!(matches!(
             unchanged,
@@ -495,6 +649,7 @@ mod tests {
             &mut revision,
             &members,
             command(2, &[2, 3], Some(1)),
+            true,
         );
         let MetadataResult::PartitionAssigned {
             assignment,
@@ -523,6 +678,7 @@ mod tests {
                 &mut revision,
                 members,
                 cmd,
+                true,
             )
         };
         let prepare = MetadataCommandV2::PrepareMigration {
@@ -610,6 +766,7 @@ mod tests {
             &mut revision,
             &members,
             command(1, &[1, 2], Some(0)),
+            true,
         );
 
         assert!(matches!(
@@ -619,6 +776,7 @@ mod tests {
                 &mut revision,
                 &members,
                 command(2, &[1, 2], Some(0)),
+                true,
             ),
             MetadataResult::PartitionEpochConflict { current: Some(current), .. }
                 if current.ownership_epoch == 1
@@ -630,6 +788,7 @@ mod tests {
                 &mut revision,
                 &members,
                 command(1, &[1, 3], Some(1)),
+                true,
             ),
             MetadataResult::Rejected { message }
                 if message.contains("committed Raft member")

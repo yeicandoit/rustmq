@@ -15,7 +15,7 @@ use crate::{broker::Broker, protocol::Publish, topic::validate_topic_name};
 
 mod authority;
 mod replay;
-pub(super) use authority::ForwardAuthority;
+pub(super) use authority::{leader_read, ForwardAuthority};
 pub(super) use replay::ReplayLedger;
 
 /// Owner receipt lifetime. Automatic sender retries must finish within this window.
@@ -23,7 +23,11 @@ pub(super) const REPLAY_WINDOW: Duration = Duration::from_secs(60);
 
 /// Stable 10-bit topic partition for forward protocol v1. Ownership itself is never hash-derived.
 pub fn topic_partition(topic: &str) -> u32 {
-    let hash = ring::digest::digest(&ring::digest::SHA256, topic.as_bytes());
+    key_partition(topic)
+}
+pub(crate) const PARTITION_COUNT: u32 = 1 << 10;
+pub(crate) fn key_partition(key: &str) -> u32 {
+    let hash = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
     u32::from(u16::from_be_bytes([hash.as_ref()[0], hash.as_ref()[1]]) >> 6)
 }
 
@@ -191,7 +195,10 @@ impl OwnerHandler {
         };
         // Only requests admitted before this proof began may share its index.
         // Membership, assignment and epoch are still checked separately for each dispatch.
-        let index = self.authority.applied_index().await?;
+        let index = self
+            .authority
+            .applied_index(request.partition_id, request.ownership_epoch)
+            .await?;
         // Hash the content outside the state-machine guard. Even a replay hit must pass the
         // authoritative fence, which stays held through lookup, dispatch, and recording.
         let identity = replay::Identity::new(source, &request)?;

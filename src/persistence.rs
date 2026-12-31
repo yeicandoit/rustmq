@@ -19,6 +19,14 @@ use crate::{
     topic::parse_filter,
 };
 
+mod partition_changes;
+pub use partition_changes::PartitionChanges;
+use partition_changes::{Capture, PendingBatch, RawBatch};
+mod partition_export;
+pub use partition_export::PartitionExport;
+pub(crate) use partition_export::ReplicaStage;
+mod partition_snapshot;
+pub use partition_snapshot::PartitionSnapshot;
 pub const SCHEMA_VERSION: u32 = 7;
 const PREVIOUS_SCHEMA_VERSIONS: [u32; 5] = [2, 3, 4, 5, 6];
 
@@ -294,6 +302,14 @@ impl StoreOperation {
 }
 
 pub trait DurableStore: Send + Sync {
+    /// Pin one partition at a writer-queue boundary; this is not an ownership proof.
+    fn partition_snapshot(&self, _partition: u32) -> Result<PartitionSnapshot> {
+        bail!("partition snapshots require an enabled persistent store")
+    }
+    /// Pin a snapshot and begin tracking subsequent committed batches at the same writer boundary.
+    fn partition_catch_up(&self, _partition: u32) -> Result<(PartitionSnapshot, PartitionChanges)> {
+        bail!("partition catch-up requires an enabled persistent store")
+    }
     fn apply(&self, operations: Vec<StoreOperation>) -> Result<()>;
     fn apply_immediate(&self, operations: Vec<StoreOperation>) -> Result<()>;
     fn flush(&self) -> Result<()>;
@@ -321,13 +337,24 @@ impl DurableStore for DisabledStore {
     }
 }
 
-type CommandAck = mpsc::SyncSender<std::result::Result<(), String>>;
+type CommandAck<T = ()> = mpsc::SyncSender<std::result::Result<T, String>>;
 
 enum StoreCommand {
     AtomicBatch {
         operations: Vec<StoreOperation>,
         immediate: bool,
         ack: Option<CommandAck>,
+    },
+    Snapshot(CommandAck<redb::ReadTransaction>),
+    BeginCapture {
+        partition: u32,
+        token: std::sync::Weak<()>,
+        ack: CommandAck<redb::ReadTransaction>,
+    },
+    ReadCapture {
+        token: std::sync::Weak<()>,
+        after: u64,
+        ack: CommandAck<Option<Arc<RawBatch>>>,
     },
     Flush(CommandAck),
     Shutdown(CommandAck),
@@ -350,13 +377,17 @@ impl WriterStore {
         }
     }
 
-    fn send_with_ack(&self, command: impl FnOnce(CommandAck) -> StoreCommand) -> Result<()> {
+    fn send_with_ack<T>(&self, command: impl FnOnce(CommandAck<T>) -> StoreCommand) -> Result<T> {
+        Self::request(&self.sender, command)
+    }
+    fn request<T>(
+        sender: &mpsc::SyncSender<StoreCommand>,
+        command: impl FnOnce(CommandAck<T>) -> StoreCommand,
+    ) -> Result<T> {
         let (ack, receiver) = mpsc::sync_channel(1);
         let command = command(ack);
         Self::blocking_boundary(|| {
-            self.sender
-                .send(command)
-                .context("persistence writer stopped")?;
+            sender.send(command).context("persistence writer stopped")?;
             receiver
                 .recv()
                 .context("persistence writer stopped before acknowledging command")?
@@ -366,6 +397,31 @@ impl WriterStore {
 }
 
 impl DurableStore for WriterStore {
+    fn partition_snapshot(&self, partition: u32) -> Result<PartitionSnapshot> {
+        anyhow::ensure!(
+            partition < crate::cluster::forward::PARTITION_COUNT,
+            "invalid business partition ID"
+        );
+        Ok(PartitionSnapshot::new(
+            partition,
+            self.send_with_ack(StoreCommand::Snapshot)?,
+        ))
+    }
+    fn partition_catch_up(&self, partition: u32) -> Result<(PartitionSnapshot, PartitionChanges)> {
+        anyhow::ensure!(
+            partition < crate::cluster::forward::PARTITION_COUNT,
+            "invalid business partition ID"
+        );
+        let token = Arc::new(());
+        let transaction = self.send_with_ack(|ack| StoreCommand::BeginCapture {
+            partition,
+            token: Arc::downgrade(&token),
+            ack,
+        })?;
+        let mut snapshot = PartitionSnapshot::new(partition, transaction);
+        snapshot.capture = Arc::downgrade(&token);
+        Ok((snapshot, PartitionChanges::new(self.sender.clone(), token)))
+    }
     fn apply(&self, operations: Vec<StoreOperation>) -> Result<()> {
         if operations.is_empty() {
             return Ok(());
@@ -787,11 +843,7 @@ fn validate_snapshot(snapshot: &StoreSnapshot, revisions: &HashMap<String, u64>)
             record.revision,
             revisions,
         )?;
-        validate_topic_name(topic)?;
-        if record.publish.topic != *topic {
-            bail!("persisted retained key/topic mismatch for {topic}");
-        }
-        validate_publish(&record.publish, "retained publish")?;
+        validate_retained(topic, record)?;
     }
     for (client_id, record) in &snapshot.wills {
         validate_record_revision(
@@ -799,16 +851,7 @@ fn validate_snapshot(snapshot: &StoreSnapshot, revisions: &HashMap<String, u64>)
             record.revision,
             revisions,
         )?;
-        validate_client_id(client_id)?;
-        if record.client_id != *client_id {
-            bail!("persisted Will key/client mismatch for {client_id}");
-        }
-        validate_generation(record.generation, "pending Will generation")?;
-        validate_publisher_identity(
-            record.publisher_username.as_deref(),
-            &record.publisher_peerhost,
-        )?;
-        validate_will(&record.will)?;
+        validate_pending_will(client_id, record)?;
     }
     if snapshot.api_keys.len() > MAX_API_KEYS {
         bail!("persisted API key count exceeds the supported limit");
@@ -874,6 +917,27 @@ fn validate_record_revision(
     Ok(())
 }
 
+fn validate_retained(topic: &str, record: &PersistentRetained) -> Result<()> {
+    validate_topic_name(topic)?;
+    if record.publish.topic != topic {
+        bail!("persisted retained key/topic mismatch for {topic}");
+    }
+    validate_publish(&record.publish, "retained publish")?;
+    Ok(())
+}
+fn validate_pending_will(client_id: &str, record: &PersistentPendingWill) -> Result<()> {
+    validate_client_id(client_id)?;
+    if record.client_id != client_id {
+        bail!("persisted Will key/client mismatch for {client_id}");
+    }
+    validate_generation(record.generation, "pending Will generation")?;
+    validate_publisher_identity(
+        record.publisher_username.as_deref(),
+        &record.publisher_peerhost,
+    )?;
+    validate_will(&record.will)?;
+    Ok(())
+}
 fn validate_session(client_id: &str, record: &PersistentSession) -> Result<()> {
     validate_client_id(client_id)?;
     if record.client_id != client_id {
@@ -1014,14 +1078,49 @@ fn writer_loop(
     receiver: mpsc::Receiver<StoreCommand>,
     mut revisions: HashMap<String, u64>,
 ) {
+    let mut capture: Option<Capture> = None;
     while let Ok(command) = receiver.recv() {
+        if capture.as_ref().is_some_and(|c| !c.active()) {
+            capture = None;
+        }
         match command {
+            StoreCommand::BeginCapture {
+                partition,
+                token,
+                ack,
+            } => {
+                let result = if capture.is_some() {
+                    Err("a partition catch-up is already active".into())
+                } else {
+                    database
+                        .begin_read()
+                        .inspect(|_| {
+                            capture = Some(Capture::new(partition, token));
+                        })
+                        .map_err(|e| e.to_string())
+                };
+                let _ = ack.send(result);
+            }
+            StoreCommand::ReadCapture { token, after, ack } => {
+                let result = capture
+                    .as_ref()
+                    .filter(|c| c.matches(&token))
+                    .ok_or_else(|| "partition capture expired; take a new snapshot".to_string())
+                    .and_then(|c| c.read_after(after).map_err(|e| e.to_string()));
+                let _ = ack.send(result);
+            }
             StoreCommand::AtomicBatch {
                 operations,
                 immediate,
                 ack,
             } => {
-                let result = apply_batch(&database, &operations, &mut revisions, immediate);
+                let result = apply_batch(
+                    &database,
+                    &operations,
+                    &mut revisions,
+                    immediate,
+                    &mut capture,
+                );
                 if let Err(error) = &result {
                     tracing::error!(%error, "hard persistence writer error; aborting process");
                     std::process::abort();
@@ -1029,6 +1128,9 @@ fn writer_loop(
                 if let Some(ack) = ack {
                     let _ = ack.send(result.map_err(|error| format!("{error:#}")));
                 }
+            }
+            StoreCommand::Snapshot(ack) => {
+                let _ = ack.send(database.begin_read().map_err(|e| e.to_string()));
             }
             StoreCommand::Flush(ack) => {
                 let result = flush_database(&database);
@@ -1056,6 +1158,7 @@ fn apply_batch(
     operations: &[StoreOperation],
     revisions: &mut HashMap<String, u64>,
     immediate: bool,
+    capture: &mut Option<Capture>,
 ) -> Result<()> {
     let mut batch_revisions = HashMap::new();
     let accepted: Vec<&StoreOperation> = operations
@@ -1084,6 +1187,7 @@ fn apply_batch(
     {
         bail!("refusing an unsafe persistence revision");
     }
+    let mut delta = capture.as_ref().map(|c| PendingBatch::new(c.partition));
     let mut transaction = database
         .begin_write()
         .context("begin persistence transaction")?;
@@ -1101,49 +1205,64 @@ fn apply_batch(
         let mut dashboard_users = transaction.open_table(DASHBOARD_USERS)?;
         let mut meta = transaction.open_table(META)?;
         for operation in &accepted {
-            match operation {
+            let value = match operation {
                 StoreOperation::PutSession { client_id, record } => {
                     let value = serde_json::to_vec(record)?;
                     sessions.insert(client_id.as_str(), value.as_slice())?;
+                    Some(value)
                 }
                 StoreOperation::DeleteSession { client_id, .. } => {
                     sessions.remove(client_id.as_str())?;
+                    None
                 }
                 StoreOperation::PutRetained { topic, record } => {
                     let value = serde_json::to_vec(record)?;
                     retained.insert(topic.as_str(), value.as_slice())?;
+                    Some(value)
                 }
                 StoreOperation::DeleteRetained { topic, .. } => {
                     retained.remove(topic.as_str())?;
+                    None
                 }
                 StoreOperation::PutWill { client_id, record } => {
                     let value = serde_json::to_vec(record)?;
                     wills.insert(client_id.as_str(), value.as_slice())?;
+                    Some(value)
                 }
                 StoreOperation::DeleteWill { client_id, .. } => {
                     wills.remove(client_id.as_str())?;
+                    None
                 }
                 StoreOperation::PutApiKey { name, record } => {
                     let value = serde_json::to_vec(record)?;
                     api_keys.insert(name.as_str(), value.as_slice())?;
+                    None
                 }
                 StoreOperation::DeleteApiKey { name, .. } => {
                     api_keys.remove(name.as_str())?;
+                    None
                 }
                 StoreOperation::PutBan { id, record } => {
                     let value = serde_json::to_vec(record)?;
                     bans.insert(id.as_str(), value.as_slice())?;
+                    None
                 }
                 StoreOperation::DeleteBan { id, .. } => {
                     bans.remove(id.as_str())?;
+                    None
                 }
                 StoreOperation::PutDashboardUser { username, record } => {
                     let value = serde_json::to_vec(record)?;
                     dashboard_users.insert(username.as_str(), value.as_slice())?;
+                    None
                 }
                 StoreOperation::DeleteDashboardUser { username, .. } => {
                     dashboard_users.remove(username.as_str())?;
+                    None
                 }
+            };
+            if let Some(batch) = &mut delta {
+                batch.observe(operation, value);
             }
             let key = operation.revision_key();
             let value = serde_json::to_vec(&operation.revision())?;
@@ -1153,6 +1272,12 @@ fn apply_batch(
     transaction
         .commit()
         .context("commit persistence transaction")?;
+    if let (Some(window), Some(batch)) = (capture.as_mut(), delta) {
+        // The publisher can resume only through complete committed transactions.
+        if !window.append(batch) {
+            *capture = None;
+        }
+    }
     for operation in accepted {
         revisions.insert(operation.revision_key(), operation.revision());
     }

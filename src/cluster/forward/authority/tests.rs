@@ -11,7 +11,7 @@ async fn within<F: Future>(future: F) -> F::Output {
 
 fn enqueue(pending: &mpsc::Sender<Ticket>) -> oneshot::Receiver<Option<u64>> {
     let (ticket, reply) = oneshot::channel();
-    pending.try_send(ticket).unwrap();
+    pending.try_send(((7, 1), ticket)).unwrap();
     reply
 }
 
@@ -26,7 +26,7 @@ fn controlled(capacity: usize) -> (ForwardAuthority, mpsc::UnboundedReceiver<Pro
         Duration::ZERO,
         Duration::from_secs(60),
         Arc::new(AtomicU64::new(0)),
-        move || {
+        move |_| {
             let (gate, release) = oneshot::channel();
             started.send(gate).unwrap();
             async move { release.await?.map(|()| INDEX) }
@@ -73,7 +73,7 @@ async fn abandoned_pending_cohort_never_starts_a_proof() {
         Duration::ZERO,
         Duration::ZERO,
         rounds.clone(),
-        || async { panic!("no live tickets") },
+        |_| async { panic!("no live tickets") },
     ))
     .await;
     assert_eq!(rounds.load(Ordering::Relaxed), 0);
@@ -87,7 +87,7 @@ async fn cancelling_active_request_does_not_dispatch_or_strand_next_caller() {
     let caller = tokio::spawn({
         let authority = authority.clone();
         async move {
-            let index = authority.applied_index().await.unwrap();
+            let index = authority.applied_index(7, 1).await.unwrap();
             dispatch.send(index).unwrap();
         }
     });
@@ -115,7 +115,7 @@ async fn timeout_fails_closed_and_next_round_recovers() {
         Duration::ZERO,
         Duration::ZERO,
         rounds.clone(),
-        move || {
+        move |_| {
             let stall = std::mem::take(&mut first);
             async move {
                 if stall {
@@ -139,7 +139,7 @@ async fn dropping_authority_stops_blocked_proof_and_closes_all_tickets() {
     let mut blocked = within(gates.recv()).await.unwrap();
     // Capacity one allows one active proof AND one pending ticket; a third is refused.
     let pending = enqueue(&authority.pending);
-    let err = within(authority.applied_index()).await.unwrap_err();
+    let err = within(authority.applied_index(7, 1)).await.unwrap_err();
     assert_eq!(err.to_string(), "owner proof queue unavailable");
 
     drop(authority);
@@ -147,4 +147,28 @@ async fn dropping_authority_stops_blocked_proof_and_closes_all_tickets() {
     assert!(within(active).await.is_err());
     assert!(within(pending).await.is_err());
     assert!(within(gates.recv()).await.is_none());
+}
+
+#[tokio::test]
+async fn mixed_batch_requires_leader_read() {
+    let (pending, rx) = mpsc::channel(2);
+    let first = enqueue(&pending);
+    let (ticket, second) = oneshot::channel();
+    pending.try_send(((8, 1), ticket)).unwrap();
+    drop(pending);
+    within(run(
+        rx,
+        2,
+        Duration::ZERO,
+        Duration::from_secs(1),
+        Arc::default(),
+        |partition| async move {
+            assert_eq!(partition, None);
+            Ok(INDEX)
+        },
+    ))
+    .await;
+    for reply in [first, second] {
+        assert_eq!(reply.await.unwrap(), Some(INDEX));
+    }
 }

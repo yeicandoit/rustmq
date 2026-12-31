@@ -14,6 +14,7 @@ axum = { version = "=0.8.1", features = ["ws"] }
 base64 = "=0.22.1"
 bytes = "=1.10.1"
 dashmap = "=6.1.0"
+form_urlencoded = "=1.2.2"
 ipnet = "=2.12.2"
 lz4_flex = "=0.11.6"
 openraft = { version = "=0.9.21", features = ["serde", "storage-v2"] }

@@ -59,6 +59,17 @@ pub struct MetadataNode {
 pub enum MetadataCommand {
     V1(MetadataCommandV1),
     V2(MetadataCommandV2),
+    /// Same partition operations, with continuous target membership required for cutover.
+    V3(MetadataCommandV2),
+    V4Cutover {
+        partition_id: u32,
+        migration_id: u64,
+        sealed_source: Option<NodeId>,
+    },
+    V5BeginRemoval {
+        node_id: NodeId,
+        expected_membership: openraft::LogId<NodeId>,
+    },
 }
 
 /// Metadata key-value operations supported by schema version 1.
@@ -124,6 +135,7 @@ pub enum MigrationPhase {
     /// The caller has finished cleanup; a new handoff may now start.
     Cleanup,
     Aborted,
+    Sealing,
 }
 
 impl MigrationPhase {
@@ -140,6 +152,9 @@ pub struct PartitionMigration {
     pub source: PartitionAssignment,
     pub target_owner: NodeId,
     pub target_replicas: BTreeSet<NodeId>,
+    /// False after any target leaves membership, or if an older snapshot lacks proof.
+    #[serde(default)]
+    pub target_membership_intact: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -148,10 +163,18 @@ pub struct PartitionAssignment {
     pub owner: NodeId,
     /// Complete replica set, including the owner.
     pub replicas: BTreeSet<NodeId>,
-    /// Monotonically increases whenever owner or replicas change.
+    /// Increases on placement changes and when a removed owner NodeId is readmitted.
     pub ownership_epoch: u64,
     /// Global metadata revision that committed this assignment.
     pub revision: u64,
+}
+
+/// Pending revocation and the committed partition owners that must observe it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MemberRemoval {
+    pub node_id: NodeId,
+    pub generation: u64,
+    pub owners: BTreeSet<NodeId>,
 }
 
 /// Authority attached to every inter-node partition write.
@@ -166,6 +189,10 @@ pub struct PartitionWriteFence {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum PartitionFenceError {
+    MemberRevoking {
+        node_id: NodeId,
+        generation: u64,
+    },
     AssignmentNotFound {
         partition_id: u32,
     },
@@ -183,11 +210,22 @@ pub enum PartitionFenceError {
         provided_epoch: u64,
         current_epoch: u64,
     },
+    PartitionSealed {
+        partition_id: u32,
+        migration_id: u64,
+    },
 }
 
 impl fmt::Display for PartitionFenceError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MemberRevoking {
+                node_id,
+                generation,
+            } => write!(
+                formatter,
+                "member {node_id} is being removed at generation {generation}"
+            ),
             Self::AssignmentNotFound { partition_id } => {
                 write!(
                     formatter,
@@ -213,6 +251,13 @@ impl fmt::Display for PartitionFenceError {
                 formatter,
                 "target owner {target_owner} is stale; current owner is {current_owner}"
             ),
+            Self::PartitionSealed {
+                partition_id,
+                migration_id,
+            } => write!(
+                formatter,
+                "partition {partition_id} is sealed for migration {migration_id}"
+            ),
             Self::StaleEpoch {
                 provided_epoch,
                 current_epoch,
@@ -237,20 +282,43 @@ pub struct MetadataRequest {
 impl MetadataRequest {
     /// Normalize at leader ingress only, never when replaying committed Raft entries.
     pub(crate) fn into_proposal(mut self) -> Self {
-        if let MetadataCommand::V2(MetadataCommandV2::AssignPartition {
-            partition_id,
-            owner,
-            replicas,
-            expected_epoch,
-        }) = self.command
-        {
-            self.command = MetadataCommand::V2(MetadataCommandV2::PlanPartition {
+        use MetadataCommand::{V4Cutover, V2, V3};
+        self.command = match self.command {
+            V2(MetadataCommandV2::AdvanceMigration {
                 partition_id,
-                owner,
-                replicas,
-                expected_epoch,
-            });
-        }
+                migration_id,
+                phase: MigrationPhase::Cutover,
+            })
+            | V3(MetadataCommandV2::AdvanceMigration {
+                partition_id,
+                migration_id,
+                phase: MigrationPhase::Cutover,
+            })
+            | V4Cutover {
+                partition_id,
+                migration_id,
+                ..
+            } => V4Cutover {
+                partition_id,
+                migration_id,
+                sealed_source: None,
+            },
+            V2(command) | V3(command) => V3(match command {
+                MetadataCommandV2::AssignPartition {
+                    partition_id,
+                    owner,
+                    replicas,
+                    expected_epoch,
+                } => MetadataCommandV2::PlanPartition {
+                    partition_id,
+                    owner,
+                    replicas,
+                    expected_epoch,
+                },
+                other => other,
+            }),
+            other @ (MetadataCommand::V1(_) | MetadataCommand::V5BeginRemoval { .. }) => other,
+        };
         self
     }
 }
@@ -273,6 +341,9 @@ pub struct MetadataValue {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum MetadataResult {
+    RemovalPrepared {
+        removal: MemberRemoval,
+    },
     Applied {
         revision: u64,
         previous_value: Option<Vec<u8>>,
@@ -404,6 +475,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cutover_proposals_never_trust_ingress_proof() {
+        let legacy = MetadataCommandV2::AdvanceMigration {
+            partition_id: 7,
+            migration_id: 42,
+            phase: MigrationPhase::Cutover,
+        };
+        let unsigned = MetadataCommand::V4Cutover {
+            partition_id: 7,
+            migration_id: 42,
+            sealed_source: None,
+        };
+        for command in [
+            MetadataCommand::V2(legacy.clone()),
+            MetadataCommand::V3(legacy),
+            MetadataCommand::V4Cutover {
+                partition_id: 7,
+                migration_id: 42,
+                sealed_source: Some(NodeId::new(1)),
+            },
+        ] {
+            let request = MetadataRequest {
+                request_id: "retry".into(),
+                command,
+            };
+            let proposal: MetadataRequest =
+                serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
+            assert_eq!(
+                proposal.into_proposal(),
+                MetadataRequest {
+                    request_id: request.request_id,
+                    command: unsigned.clone()
+                }
+            );
+        }
+    }
     #[test]
     fn unknown_command_versions_fail_closed() {
         let value = serde_json::json!({

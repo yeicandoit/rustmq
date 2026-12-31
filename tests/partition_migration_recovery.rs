@@ -32,9 +32,17 @@ async fn apply(
     request_id: &str,
     command: MetadataCommandV2,
 ) -> MetadataResult {
+    apply_versioned(state, index, request_id, MetadataCommand::V2(command)).await
+}
+async fn apply_versioned(
+    state: &mut Arc<RocksStateMachine>,
+    index: u64,
+    request_id: &str,
+    command: MetadataCommand,
+) -> MetadataResult {
     let request = MetadataRequest {
         request_id: request_id.to_owned(),
-        command: MetadataCommand::V2(command),
+        command,
     };
     let responses = state
         .apply([entry(index, EntryPayload::Normal(request))])
@@ -181,7 +189,19 @@ async fn migration_resumes_after_restart_and_snapshot_without_a_second_cutover()
         assert_migration(&state, &catching_up).await;
         assert_authority(&state, &source, TARGET, next_epoch).await;
 
-        let result = apply(&mut state, 6, "cutover", advance(Cutover)).await;
+        // Old logs never recorded target continuity. A new proposal cannot infer
+        // it from current membership, while replaying a committed V2 cutover must work.
+        let guarded = apply_versioned(
+            &mut state,
+            6,
+            "guarded-cutover",
+            MetadataCommand::V3(advance(Cutover)),
+        )
+        .await;
+        assert!(
+            matches!(guarded, MetadataResult::Rejected { message } if message.contains("continuity"))
+        );
+        let result = apply(&mut state, 7, "cutover", advance(Cutover)).await;
         let cutover = updated(result, Cutover);
         drop(state);
         let mut state = open(path);
@@ -196,15 +216,341 @@ async fn migration_resumes_after_restart_and_snapshot_without_a_second_cutover()
         assert_eq!(target.ownership_epoch, next_epoch);
         assert_authority(&state, &target, SOURCE, source.ownership_epoch).await;
 
-        let result = apply(&mut state, 7, "cleanup", advance(Cleanup)).await;
+        let result = apply(&mut state, 8, "cleanup", advance(Cleanup)).await;
         let cleanup = updated(result, Cleanup);
         drop(state);
         let mut state = open(path);
         assert_migration(&state, &cleanup).await;
         // Retrying the epoch-changing entry must return its old result, not rewind Cleanup.
-        let replay = apply(&mut state, 8, "cutover", advance(Cutover)).await;
+        let replay = apply(&mut state, 9, "cutover", advance(Cutover)).await;
         assert_eq!(updated(replay, Cutover), cutover);
         assert_migration(&state, &cleanup).await;
         assert_authority(&state, &target, SOURCE, source.ownership_epoch).await;
+    }
+}
+
+#[tokio::test]
+async fn owner_readmission_after_restart_rotates_epoch_once_and_aborts_pending_migration() {
+    use MigrationPhase::{Aborted, CatchUp, Prepare};
+
+    let membership = |index, voters: &[NodeId], members: &[NodeId]| {
+        let nodes = members
+            .iter()
+            .map(|&id| (id, MetadataNode::default()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        entry(
+            index,
+            EntryPayload::Membership(Membership::new(
+                vec![voters.iter().copied().collect()],
+                nodes,
+            )),
+        )
+    };
+    let both = [SOURCE, TARGET];
+    for pending_phase in [Prepare, CatchUp] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = open(dir.path());
+        state.apply([membership(1, &both, &both)]).await.unwrap();
+        let assign = MetadataCommandV2::AssignPartition {
+            partition_id: PARTITION,
+            owner: TARGET,
+            replicas: BTreeSet::from([TARGET]),
+            expected_epoch: Some(0),
+        };
+        let MetadataResult::PartitionAssigned { assignment, .. } =
+            apply(&mut state, 2, "assign", assign).await
+        else {
+            panic!("expected initial assignment");
+        };
+        let old_epoch = assignment.ownership_epoch;
+        let fence = PartitionWriteFence {
+            partition_id: PARTITION,
+            source_node: SOURCE,
+            target_owner: TARGET,
+            ownership_epoch: old_epoch,
+        };
+
+        // Demote the owner to learner, then promote it without removing its NodeId.
+        for role_change in [membership(3, &[SOURCE], &both), membership(4, &both, &both)] {
+            state.apply([role_change]).await.unwrap();
+            let valid = state
+                .validate_partition_write(fence)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(valid.ownership_epoch, old_epoch);
+        }
+        let prepare = MetadataCommandV2::PrepareMigration {
+            partition_id: PARTITION,
+            expected_epoch: old_epoch,
+            target_owner: SOURCE,
+            target_replicas: BTreeSet::from([SOURCE]),
+        };
+        let mut pending = updated(apply(&mut state, 5, "prepare", prepare).await, Prepare);
+        let mut removal_index = 6;
+        if pending_phase == CatchUp {
+            let advance = MetadataCommandV2::AdvanceMigration {
+                partition_id: PARTITION,
+                migration_id: pending.migration_id,
+                phase: CatchUp,
+            };
+            pending = updated(apply(&mut state, 6, "catch-up", advance).await, CatchUp);
+            removal_index += 1;
+        }
+        state
+            .apply([membership(removal_index, &[SOURCE], &[SOURCE])])
+            .await
+            .unwrap();
+        let missing = Err(PartitionFenceError::TargetNotCommitted {
+            target_owner: TARGET,
+        });
+        assert_eq!(
+            state.validate_partition_write(fence).await.unwrap(),
+            missing
+        );
+        // Recover one phase from disk and the other on a fresh snapshot receiver.
+        let receiver = tempfile::tempdir().unwrap();
+        let recovery_path = if pending_phase == CatchUp {
+            let snapshot = state.build_snapshot().await.unwrap();
+            open(receiver.path())
+                .install_snapshot(&snapshot.meta, snapshot.snapshot)
+                .await
+                .unwrap();
+            receiver.path()
+        } else {
+            dir.path()
+        };
+        drop(state);
+        let mut state = open(recovery_path);
+        assert_eq!(
+            state.validate_partition_write(fence).await.unwrap(),
+            missing
+        );
+        assert_migration(&state, &pending).await;
+        let absent = state
+            .partition_assignment(PARTITION)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(absent.ownership_epoch, old_epoch);
+
+        let next_epoch = old_epoch + 1;
+        let aborted = PartitionMigration {
+            phase: Aborted,
+            ..pending
+        };
+        for index in [removal_index + 1, removal_index + 2] {
+            state
+                .apply([membership(index, &both, &both)])
+                .await
+                .unwrap();
+            let current = state
+                .partition_assignment(PARTITION)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(current.owner, TARGET);
+            assert_eq!(current.ownership_epoch, next_epoch);
+            assert_authority(&state, &current, SOURCE, old_epoch).await;
+            assert_migration(&state, &aborted).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn cutover_requires_continuous_target_membership_across_snapshot_and_restart() {
+    use MigrationPhase::{Aborted, CatchUp, Cutover, Prepare};
+    let learner = NodeId::new(3);
+    let all = [SOURCE, TARGET, learner];
+    let membership = |index, members: &[NodeId]| {
+        entry(
+            index,
+            EntryPayload::Membership(Membership::new(
+                vec![BTreeSet::from([SOURCE])],
+                members
+                    .iter()
+                    .map(|&id| (id, MetadataNode::default()))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            )),
+        )
+    };
+    // A replacement target owner and a replacement non-owner replica both invalidate catch-up.
+    for removed in [TARGET, learner] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = open(dir.path());
+        state.apply([membership(1, &all)]).await.unwrap();
+        let result = apply(
+            &mut state,
+            2,
+            "assign",
+            MetadataCommandV2::AssignPartition {
+                partition_id: PARTITION,
+                owner: SOURCE,
+                replicas: [SOURCE].into(),
+                expected_epoch: Some(0),
+            },
+        )
+        .await;
+        let MetadataResult::PartitionAssigned { assignment, .. } = result else {
+            panic!("expected assignment")
+        };
+        let prepare = MetadataCommand::V3(MetadataCommandV2::PrepareMigration {
+            partition_id: PARTITION,
+            expected_epoch: assignment.ownership_epoch,
+            target_owner: TARGET,
+            target_replicas: [TARGET, learner].into(),
+        });
+        let migration = updated(
+            apply_versioned(&mut state, 3, "prepare", prepare.clone()).await,
+            Prepare,
+        );
+        let advance = |migration_id, phase| {
+            MetadataCommand::V3(MetadataCommandV2::AdvanceMigration {
+                partition_id: PARTITION,
+                migration_id,
+                phase,
+            })
+        };
+        updated(
+            apply_versioned(
+                &mut state,
+                4,
+                "catchup",
+                advance(migration.migration_id, CatchUp),
+            )
+            .await,
+            CatchUp,
+        );
+        state
+            .apply([
+                membership(
+                    5,
+                    &all.into_iter()
+                        .filter(|id| *id != removed)
+                        .collect::<Vec<_>>(),
+                ),
+                membership(6, &all),
+            ])
+            .await
+            .unwrap();
+        let receiver = tempfile::tempdir().unwrap();
+        let snapshot = state.build_snapshot().await.unwrap();
+        open(receiver.path())
+            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .unwrap();
+        drop(state);
+        for path in [dir.path(), receiver.path()] {
+            let mut state = open(path);
+            let cutover = apply_versioned(
+                &mut state,
+                7,
+                "cutover",
+                advance(migration.migration_id, Cutover),
+            )
+            .await;
+            assert!(
+                matches!(cutover, MetadataResult::Rejected { message } if message.contains("continuity"))
+            );
+            assert_eq!(
+                state.partition_assignment(PARTITION).await.unwrap(),
+                Some(assignment.clone())
+            );
+            updated(
+                apply_versioned(
+                    &mut state,
+                    8,
+                    "abort",
+                    advance(migration.migration_id, Aborted),
+                )
+                .await,
+                Aborted,
+            );
+            let fresh = updated(
+                apply_versioned(&mut state, 9, "reprepare", prepare.clone()).await,
+                Prepare,
+            );
+            assert_ne!(fresh.migration_id, migration.migration_id);
+            updated(
+                apply_versioned(
+                    &mut state,
+                    10,
+                    "recatchup",
+                    advance(fresh.migration_id, CatchUp),
+                )
+                .await,
+                CatchUp,
+            );
+            let sealed = updated(
+                apply_versioned(
+                    &mut state,
+                    11,
+                    "seal",
+                    advance(fresh.migration_id, MigrationPhase::Sealing),
+                )
+                .await,
+                MigrationPhase::Sealing,
+            );
+            // A receiver with only the snapshot (no original log or transport
+            // connection) must still fence the source's otherwise valid epoch.
+            let snapshot = state.build_snapshot().await.unwrap();
+            let copy = tempfile::tempdir().unwrap();
+            open(copy.path())
+                .install_snapshot(&snapshot.meta, snapshot.snapshot)
+                .await
+                .unwrap();
+            let mut restored = open(copy.path());
+            assert_migration(&restored, &sealed).await;
+            let fence = PartitionWriteFence {
+                partition_id: PARTITION,
+                source_node: TARGET,
+                target_owner: SOURCE,
+                ownership_epoch: assignment.ownership_epoch,
+            };
+            assert_eq!(
+                restored.validate_partition_write(fence).await.unwrap(),
+                Err(PartitionFenceError::PartitionSealed {
+                    partition_id: PARTITION,
+                    migration_id: fresh.migration_id
+                })
+            );
+            updated(
+                apply_versioned(
+                    &mut restored,
+                    12,
+                    "abort-seal",
+                    advance(fresh.migration_id, Aborted),
+                )
+                .await,
+                Aborted,
+            );
+            assert_eq!(
+                restored.validate_partition_write(fence).await.unwrap(),
+                Ok(assignment.clone())
+            );
+            updated(
+                apply_versioned(
+                    &mut state,
+                    12,
+                    "recutover",
+                    MetadataCommand::V4Cutover {
+                        partition_id: PARTITION,
+                        migration_id: fresh.migration_id,
+                        sealed_source: Some(SOURCE),
+                    },
+                )
+                .await,
+                Cutover,
+            );
+            let current = state
+                .partition_assignment(PARTITION)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (current.owner, current.ownership_epoch),
+                (TARGET, assignment.ownership_epoch + 1)
+            );
+        }
     }
 }

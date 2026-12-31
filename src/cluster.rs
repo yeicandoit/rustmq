@@ -31,7 +31,7 @@ pub use rocks::{
 };
 pub use runtime::ClusterRuntime;
 pub use types::{
-    MetadataCommand, MetadataCommandV1, MetadataCommandV2, MetadataNode, MetadataRaft,
+    MemberRemoval, MetadataCommand, MetadataCommandV1, MetadataCommandV2, MetadataNode, MetadataRaft,
     MetadataRaftConfig, MetadataRequest, MetadataResponse, MetadataResult, MetadataValue,
     MigrationPhase, NodeId, PartitionAssignment, PartitionFenceError, PartitionMigration,
     PartitionWriteFence,
